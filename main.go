@@ -209,7 +209,7 @@ func main() {
 	}
 
 	// Default swear words (if no file provided)
-	swears := []string{"asshole", "cunt", "shit", "fuck", "fucker", "mother fucker", "bullshit", "fucking", "shithead", "cock", "jesus", "Jesus", "Christ", "christ", "Jesus Christ", "jesus christ", "Goddammit", "goddammit", "Goddamn", "goddamn", "God damn", "god damn", "bitch", "dickhead"}
+	swears := []string{"asshole", "cunt", "shit", "fuck", "fucker", "mother fucker", "bullshit", "fucking", "shithead", "cock", "shitty", "jesus", "Jesus", "Christ", "christ", "Jesus Christ", "jesus christ", "Goddammit", "goddammit", "Goddamn", "goddamn", "God damn", "god damn", "bitch", "dickhead"}
 
 	if *swearFile != "" {
 		var err error
