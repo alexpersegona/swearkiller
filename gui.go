@@ -693,10 +693,16 @@ func (app *SwearKillerApp) executeFFmpeg() {
 		progressArgs = append(progressArgs, args[len(args)-1])
 		cmd := exec.Command("ffmpeg", progressArgs...)
 
-		// Set up pipes to capture stdout for progress
+		// Set up pipes to capture stdout for progress and stderr for errors
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			app.log(fmt.Sprintf("Error setting up progress pipe: %v", err))
+			return
+		}
+
+		stderr, err := cmd.StderrPipe()
+		if err != nil {
+			app.log(fmt.Sprintf("Error setting up error pipe: %v", err))
 			return
 		}
 
@@ -705,6 +711,16 @@ func (app *SwearKillerApp) executeFFmpeg() {
 			app.log(fmt.Sprintf("Error starting FFmpeg: %v", err))
 			return
 		}
+
+		// Capture stderr for error messages
+		var stderrBuf strings.Builder
+		go func() {
+			scanner := bufio.NewScanner(stderr)
+			for scanner.Scan() {
+				line := scanner.Text()
+				stderrBuf.WriteString(line + "\n")
+			}
+		}()
 
 		// Read progress in real-time if we have duration
 		if duration > 0 {
@@ -756,6 +772,21 @@ func (app *SwearKillerApp) executeFFmpeg() {
 		if err != nil {
 			fyne.Do(func() {
 				app.log(fmt.Sprintf("❌ Error executing FFmpeg: %v", err))
+				// Show stderr output for debugging
+				stderrOutput := stderrBuf.String()
+				if stderrOutput != "" {
+					// Only show last few lines of stderr to avoid cluttering the log
+					lines := strings.Split(strings.TrimSpace(stderrOutput), "\n")
+					numLines := len(lines)
+					startLine := 0
+					if numLines > 10 {
+						startLine = numLines - 10
+					}
+					app.log("\n📋 FFmpeg Error Details (last 10 lines):")
+					for i := startLine; i < numLines; i++ {
+						app.log(lines[i])
+					}
+				}
 			})
 		} else {
 			fyne.Do(func() {
@@ -799,9 +830,15 @@ func (app *SwearKillerApp) getVideoDuration() (float64, error) {
 	}
 
 	durationStr := strings.TrimSpace(string(output))
+
+	// Handle "N/A" or empty output from ffprobe
+	if durationStr == "" || durationStr == "N/A" {
+		return 0, fmt.Errorf("duration not available")
+	}
+
 	duration, err := strconv.ParseFloat(durationStr, 64)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("failed to parse duration '%s': %v", durationStr, err)
 	}
 
 	return duration, nil
