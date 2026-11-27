@@ -737,10 +737,11 @@ func median(values []float64) float64 {
 
 // measureSubtitleOffset listens to a sample of subtitle lines spread across
 // the video and works out how many seconds late the speech is compared with
-// the subtitles (negative means the subtitles are late). isMatch is false when
-// too few lines line up with the audio, meaning the subtitles are for a
-// different cut or frame rate, or a different video entirely.
-func measureSubtitleOffset(videoPath string, cues []subtitleCue) (offset float64, matched, sampled int, isMatch bool, err error) {
+// the subtitles (negative means the subtitles are late). matched counts the
+// sampled lines heard at that timing, out of the heard lines clear
+// enough to time. isMatch is false when too few agree, meaning the
+// subtitles are for a different cut or frame rate, or a different video.
+func measureSubtitleOffset(videoPath string, cues []subtitleCue) (offset float64, matched, heard int, isMatch bool, err error) {
 	var candidates []subtitleCue
 	for _, cue := range cues {
 		if words, _ := syncWords(cue.Text); len(words) >= 2 && cue.End-cue.Start >= 0.8 && cue.End-cue.Start <= 8 &&
@@ -752,22 +753,59 @@ func measureSubtitleOffset(videoPath string, cues []subtitleCue) (offset float64
 		return 0, 0, 0, false, fmt.Errorf("the subtitles have too few lines of dialogue to check against the audio")
 	}
 
-	samples := make([]subtitleCue, 0, syncSamples)
-	for i := range min(syncSamples, len(candidates)) {
-		// Evenly spaced, skipping the very start and end (credits, recaps).
-		samples = append(samples, candidates[(2*i+1)*len(candidates)/(2*min(syncSamples, len(candidates)))])
+	// Two rounds of evenly spaced samples, skipping the very start and end
+	// (credits, recaps); the second samples halfway between the first's.
+	// Fewer lines give a timing estimate that can be off by over half a second.
+	n := min(syncSamples, len(candidates))
+	samples := make([]subtitleCue, 0, 2*n)
+	for round := range 2 {
+		for i := range n {
+			samples = append(samples, candidates[((4*i+1+2*round)*len(candidates))/(4*n)])
+		}
 	}
+	lineOffsets, err := timeSubtitleLines(videoPath, samples)
+	if err != nil {
+		return 0, 0, 0, false, err
+	}
+
+	// Lines the audio can't confirm (music, shouting, mumbling) are no
+	// evidence either way, so only lines heard clearly enough to time count.
+	heard = len(lineOffsets)
+	if heard == 0 {
+		return 0, 0, 0, false, nil
+	}
+	offset = median(lineOffsets)
+	var inliers []float64
+	for _, o := range lineOffsets {
+		if math.Abs(o-offset) <= syncTolerance {
+			inliers = append(inliers, o)
+		}
+	}
+	matched = len(inliers)
+	offset = median(inliers)
+	// Calibrated on Breaking Bad and Die Hard 2: matching subtitles agree on
+	// 11-24 lines (48-100% of those heard); wrong-speed, wrong-episode and
+	// wrong-movie subtitles on at most 2.
+	isMatch = matched >= 6 && matched*5 >= heard*2
+	if isMatch && math.Abs(offset) < syncIgnoreBelow {
+		offset = 0
+	}
+	return offset, matched, heard, isMatch, nil
+}
+
+// timeSubtitleLines listens to the audio around each subtitle line and
+// returns how late the speech was for each line it could clearly hear.
+func timeSubtitleLines(videoPath string, samples []subtitleCue) ([]float64, error) {
 	windows := make([]Segment, len(samples))
 	for i, cue := range samples {
 		windows[i] = Segment{Start: max(0, cue.Start-syncSearchPadding), End: cue.End + syncSearchPadding}
 	}
 	heard, err := transcribeWindows(videoPath, windows)
 	if err != nil {
-		return 0, 0, len(samples), false, err
+		return nil, err
 	}
-
-	// For each sample, compare when each subtitle word should be said with
-	// when it was heard; agreeing words give that line's offset.
+	// Compare when each subtitle word should be said with when it was heard;
+	// a line counts once at least two of its words agree on the timing.
 	var lineOffsets []float64
 	for i, cue := range samples {
 		words, positions := syncWords(cue.Text)
@@ -794,28 +832,7 @@ func measureSubtitleOffset(videoPath string, cues []subtitleCue) (offset float64
 			lineOffsets = append(lineOffsets, lineOffset)
 		}
 	}
-	if len(lineOffsets) == 0 {
-		return 0, 0, len(samples), false, nil
-	}
-
-	offset = median(lineOffsets)
-	var inliers []float64
-	for _, o := range lineOffsets {
-		if math.Abs(o-offset) <= syncTolerance {
-			inliers = append(inliers, o)
-		}
-	}
-	matched = len(inliers)
-	// Calibrated on real video: matching subtitles line up on 4-12 of 12
-	// samples, wrong-speed or wrong-video subtitles on 0-2.
-	if matched < 4 || matched*3 < len(samples) {
-		return offset, matched, len(samples), false, nil
-	}
-	offset = median(inliers)
-	if math.Abs(offset) < syncIgnoreBelow {
-		offset = 0
-	}
-	return offset, matched, len(samples), true, nil
+	return lineOffsets, nil
 }
 
 // SubDL (subdl.com) subtitle API. Variables so tests can point them at a fake server.
@@ -1049,7 +1066,8 @@ var (
 		{`hdtv|pdtv|sdtv`, "tv"},
 		{`dvd`, "dvd"},
 	}
-	releaseResolutions = regexp.MustCompile(`(?i)(2160p|1080p|720p|576p|480p)`)
+	releaseParenGroupPattern = regexp.MustCompile(`\([^()]*\s([A-Za-z][A-Za-z0-9]{1,19})\)$`)
+	releaseResolutions       = regexp.MustCompile(`(?i)(2160p|1080p|720p|576p|480p)`)
 )
 
 func parseRelease(name string) releaseInfo {
@@ -1061,8 +1079,13 @@ func parseRelease(name string) releaseInfo {
 			break
 		}
 	}
-	if m := releaseGroupPattern.FindStringSubmatch(strings.TrimSpace(name)); m != nil {
+	// Ignore trailing notes like "[23.976 FPS]".
+	trimmed := strings.TrimSpace(regexp.MustCompile(`\s*\[[^\]]*\]\s*$`).ReplaceAllString(name, ""))
+	if m := releaseGroupPattern.FindStringSubmatch(trimmed); m != nil {
 		info.group = strings.ToLower(m[1] + m[2])
+	} else if m := releaseParenGroupPattern.FindStringSubmatch(trimmed); m != nil && info.source != "" {
+		// "Show (1080p BluRay x265 HEVC 10bit AAC 5.1 Silence)": the group is the last word.
+		info.group = strings.ToLower(m[1])
 	}
 	if m := releaseResolutions.FindString(lower); m != "" {
 		info.resolution = m
@@ -1213,7 +1236,11 @@ func (f *subtitleFetcher) fetch(videoPath string, logf func(string)) (string, er
 			return "", err
 		}
 		f.downloads++
-		saved := f.saveSeasonPack(filepath.Dir(videoPath), season, files, key)
+		knownEpisodes := map[string]int{}
+		for _, file := range pack.UnpackFiles {
+			knownEpisodes[filepath.Base(file.Name)] = int(file.Episode)
+		}
+		saved := f.saveSeasonPack(filepath.Dir(videoPath), season, files, knownEpisodes, key)
 		logf(fmt.Sprintf("Saved subtitles for %d episodes from the pack", saved))
 		if f.wrote(sidecar) {
 			return sidecar, nil
@@ -1236,7 +1263,7 @@ func (f *subtitleFetcher) fetch(videoPath string, logf func(string)) (string, er
 		return "", err
 	}
 	f.downloads++
-	data := bestSubtitleFile(files, season, episode)
+	data := bestSubtitleFile(files, season, episode, nil)
 	if data == nil {
 		return "", fmt.Errorf("the SubDL download for %s didn't contain its subtitles", code)
 	}
@@ -1285,7 +1312,7 @@ func (f *subtitleFetcher) search(videoPath string, season, episode int, logf fun
 // saveSeasonPack saves the pack's subtitle for every video in folder from
 // that season that has no subtitles of its own yet, or whose subtitles came
 // from an earlier pack this run. It returns how many it saved.
-func (f *subtitleFetcher) saveSeasonPack(folder string, season int, files map[string][]byte, key string) int {
+func (f *subtitleFetcher) saveSeasonPack(folder string, season int, files map[string][]byte, knownEpisodes map[string]int, key string) int {
 	entries, err := os.ReadDir(folder)
 	if err != nil {
 		return 0
@@ -1312,7 +1339,7 @@ func (f *subtitleFetcher) saveSeasonPack(folder string, season int, files map[st
 				}
 			}
 		}
-		if data := bestSubtitleFile(files, season, episode); data != nil && os.WriteFile(sidecar, data, 0644) == nil {
+		if data := bestSubtitleFile(files, season, episode, knownEpisodes); data != nil && os.WriteFile(sidecar, data, 0644) == nil {
 			f.written[sidecar] = key
 			saved++
 		}
@@ -1320,10 +1347,35 @@ func (f *subtitleFetcher) saveSeasonPack(folder string, season int, files map[st
 	return saved
 }
 
+// leadingEpisodePattern matches pack files numbered by episode alone
+// ("01 Pilot.en.srt", "E01 - Pilot.srt", "Episode 1.srt").
+var leadingEpisodePattern = regexp.MustCompile(`(?i)^\s*(?:e|ep|episode)?[ ._-]?(\d{1,3})(?:[ ._)\-]|$)`)
+
+// subtitleFileEpisode works out which episode of season a subtitle file is
+// for, from SubDL's index of the pack (knownEpisodes) or from its name.
+// It returns 0 if it can't tell.
+func subtitleFileEpisode(name string, season int, knownEpisodes map[string]int) int {
+	if episode := knownEpisodes[name]; episode > 0 {
+		return episode
+	}
+	var fileSeason, episode int
+	if _, err := fmt.Sscanf(episodeCode(name), "S%02dE%02d", &fileSeason, &episode); err == nil {
+		if fileSeason == season {
+			return episode
+		}
+		return 0
+	}
+	if m := leadingEpisodePattern.FindStringSubmatch(name); m != nil {
+		episode, _ = strconv.Atoi(m[1])
+		return episode
+	}
+	return 0
+}
+
 // bestSubtitleFile picks the file for an episode out of a download, skipping
-// "forced" files that only cover foreign-language lines.
-func bestSubtitleFile(files map[string][]byte, season, episode int) []byte {
-	want := fmt.Sprintf("S%02dE%02d", season, episode)
+// "forced" files that only cover foreign-language lines. knownEpisodes maps
+// file names to episodes from SubDL's index of the pack (may be nil).
+func bestSubtitleFile(files map[string][]byte, season, episode int, knownEpisodes map[string]int) []byte {
 	var best []byte
 	var bestName string
 	for name, data := range files {
@@ -1331,8 +1383,7 @@ func bestSubtitleFile(files map[string][]byte, season, episode int) []byte {
 		if strings.Contains(lower, "forced") {
 			continue
 		}
-		code := episodeCode(name)
-		if code != want && !(code == "" && len(files) == 1) {
+		if subtitleFileEpisode(name, season, knownEpisodes) != episode && len(files) > 1 {
 			continue
 		}
 		// Prefer the regular file over an SDH/hearing-impaired one, then the fuller one.
@@ -2089,25 +2140,25 @@ func (app *SwearKillerApp) cleanEpisode(videoPath, outputPath string, swears []s
 		logf(fmt.Sprintf("⚠️ Can't check that the subtitles match the audio (%s)", problem))
 	}
 	for !isBuiltIn && whisperSetupProblem() == "" {
-		fix, matched, sampled, isMatch, err := measureSubtitleOffset(videoPath, allCues)
+		fix, matched, heard, isMatch, err := measureSubtitleOffset(videoPath, allCues)
 		if err != nil {
 			logf(fmt.Sprintf("⚠️ Couldn't check that the subtitles match the audio: %v", err))
 			break
 		}
 		if isMatch {
 			if fix != 0 {
-				logf(fmt.Sprintf("Subtitles were %.1fs %s; corrected (%d of %d sampled lines matched)", math.Abs(fix), map[bool]string{true: "early", false: "late"}[fix > 0], matched, sampled))
+				logf(fmt.Sprintf("Subtitles were %.1fs %s; corrected (%d of %d clearly heard lines matched)", math.Abs(fix), map[bool]string{true: "early", false: "late"}[fix > 0], matched, heard))
 				allCues = shiftCues(allCues, fix)
 			} else {
-				logf(fmt.Sprintf("Subtitles match the audio (%d of %d sampled lines)", matched, sampled))
+				logf(fmt.Sprintf("Subtitles match the audio (%d of %d clearly heard lines)", matched, heard))
 			}
 			break
 		}
 		if fetcher == nil || !fetcher.wrote(srtPath) {
-			return fmt.Errorf("the subtitles (%s) don't match this video's audio: only %d of %d sampled lines lined up. "+
-				"They're probably for a different release, cut, or frame rate. Replace the .srt with one made for this release", filepath.Base(srtPath), matched, sampled)
+			return fmt.Errorf("the subtitles (%s) don't match this video's audio: only %d of %d clearly heard lines lined up. "+
+				"They're probably for a different release, cut, or frame rate. Replace the .srt with one made for this release", filepath.Base(srtPath), matched, heard)
 		}
-		logf(fmt.Sprintf("❌ These subtitles don't match the audio (%d of %d sampled lines lined up); trying another", matched, sampled))
+		logf(fmt.Sprintf("❌ These subtitles don't match the audio (%d of %d clearly heard lines lined up); trying another", matched, heard))
 		if srtPath, err = fetcher.fetch(videoPath, logf); err != nil {
 			return err
 		}
