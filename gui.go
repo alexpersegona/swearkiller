@@ -996,6 +996,12 @@ func subdlDownload(apiKey, downloadPath string) (map[string][]byte, error) {
 	}
 	body, _, err := subdlRequest(subdlDownloadURL + parsed.Path + "?" + url.Values{"api_key": {apiKey}}.Encode())
 	if err != nil {
+		// The search just succeeded with this key, so a refusal here is about
+		// the plan's download allowance, not a bad key.
+		if strings.HasPrefix(err.Error(), "SubDL didn't accept the API key") {
+			return nil, subdlError{"SubDL refused the subtitle download. Your SubDL plan may not include API downloads, " +
+				"or today's allowance is used up; check your usage at " + subdlKeyPage}
+		}
 		return nil, err
 	}
 	files := map[string][]byte{}
