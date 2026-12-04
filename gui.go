@@ -4,10 +4,12 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/color"
 	"io"
 	"math"
 	"net/http"
@@ -25,9 +27,13 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	_ "modernc.org/sqlite"
 )
 
 // Segment represents a time range for muting audio
@@ -45,34 +51,59 @@ type SubtitleStream struct {
 	Forced   bool // only covers foreign-language lines, not the full dialogue
 }
 
+// defaultSwears is the swear list until it's edited in Settings.
+var defaultSwears = []string{"asshole", "cunt", "shit", "fuck", "fucker", "mother fucker", "bullshit", "fucking", "shithead", "cock", "jesus", "christ", "jesus christ", "goddammit", "goddamn", "god damn", "bitch", "dickhead"}
+
+// subtitleChoice is one entry in the Subtitles menu: an .srt file, or a
+// built-in text track that's extracted when cleaning starts.
+type subtitleChoice struct {
+	label   string
+	srtPath string
+	track   *SubtitleStream
+}
+
 // SwearKillerApp holds the GUI state
 type SwearKillerApp struct {
-	srtPath    string
-	videoPath  string
-	outputPath string
-	offset     float64
-	swears     []string
-
-	srtLabel        *widget.Label
-	srtButton       *widget.Button
-	videoLabel      *widget.Label
-	videoButton     *widget.Button
-	folderButton    *widget.Button
-	outputLabel     *widget.Label
-	offsetEntry     *widget.Entry
-	logText         *widget.Entry
-	processBtn      *widget.Button
-	executeBtn      *widget.Button
-	progressBar     *widget.ProgressBarInfinite
-	realProgressBar *widget.ProgressBar
-	progressLabel   *widget.Label
-	autoOutput      *widget.Check
-	wordLevelMute   *widget.Check
-	settingsBtn     *widget.Button
-	lastCommand     string
-	lastSegments    []Segment
+	videoPath       string
+	outputPath      string
+	subtitleChoices []subtitleChoice
+	showRoot        string
+	showTodo        []string
+	swears          []string
 	subdlAPIKey     string
+	history         *historyDB
+	isRunning       bool
 	myWindow        fyne.Window
+
+	cleanTab          *fyne.Container
+	modeChoice        *widget.RadioGroup
+	cleanForm         *fyne.Container
+	videoRows         []fyne.CanvasObject
+	showRows          []fyne.CanvasObject
+	videoName         *widget.Label
+	videoFolder       *widget.RichText
+	chooseVideoBtn    *widget.Button
+	subtitleSelect    *widget.Select
+	subtitleNote      *widget.RichText
+	chooseSRTBtn      *widget.Button
+	outputName        *widget.Label
+	outputFolder      *widget.RichText
+	changeOutputBtn   *widget.Button
+	showName          *widget.Label
+	showFolder        *widget.RichText
+	chooseShowBtn     *widget.Button
+	episodesText      *widget.Label
+	episodesNote      *widget.RichText
+	showSubtitlesText *widget.Label
+	offsetEntry       *widget.Entry
+	wordLevelMute     *widget.Check
+	cleanBtn          *widget.Button
+	statusIcon        *widget.Icon
+	statusLabel       *widget.Label
+	progressBar       *widget.ProgressBar
+	activityBar       *widget.ProgressBarInfinite
+	logText           *widget.Label
+	logScroll         *container.Scroll
 }
 
 // parseSRTTime converts SRT timestamp (e.g., "00:01:23,456") to seconds
@@ -227,17 +258,9 @@ func shiftCues(cues []subtitleCue, seconds float64) []subtitleCue {
 	return shifted
 }
 
-// findSwearTimestamps searches an SRT file for swear words and returns the subtitle lines containing them
-func (app *SwearKillerApp) findSwearTimestamps(srtPath string, swears []string, offset float64) ([]SwearCue, error) {
-	cues, err := parseSRTFile(srtPath)
-	if err != nil {
-		return nil, err
-	}
-	return app.swearCues(cues, swears, offset), nil
-}
-
-// swearCues returns the subtitle lines containing swears, shifted by offset seconds.
-func (app *SwearKillerApp) swearCues(cues []subtitleCue, swears []string, offset float64) []SwearCue {
+// swearCues returns the subtitle lines containing swears, shifted by offset
+// seconds. Lines shifted to before the video starts are dropped.
+func swearCues(cues []subtitleCue, swears []string, offset float64) []SwearCue {
 	swearPatterns := compileSwearPatterns(swears)
 	var found []SwearCue
 	for _, cue := range cues {
@@ -246,11 +269,8 @@ func (app *SwearKillerApp) swearCues(cues []subtitleCue, swears []string, offset
 			if !pattern.MatchString(text) {
 				continue
 			}
-			start, end := cue.Start+offset, cue.End+offset
-			if start < 0 || end < 0 {
-				app.log(fmt.Sprintf("Warning: Offset %f makes segment (%f, %f) negative, skipping", offset, cue.Start, cue.End))
-			} else {
-				found = append(found, SwearCue{Segment: Segment{Start: start, End: end}, Text: text})
+			if end := cue.End + offset; end > 0 {
+				found = append(found, SwearCue{Segment: Segment{Start: max(cue.Start+offset, 0), End: end}, Text: text})
 			}
 			break
 		}
@@ -1416,20 +1436,6 @@ func buildMuteFilter(segments []Segment) string {
 	return strings.Join(filters, ",")
 }
 
-// generateFFmpegCommand creates an FFmpeg command to mute audio for the given segments
-func generateFFmpegCommand(inputVideo, outputVideo string, segments []Segment) string {
-	if len(segments) == 0 {
-		return fmt.Sprintf("No segments to mute. Copying input to output: ffmpeg -i %q -c copy %q", inputVideo, outputVideo)
-	}
-
-	filter := buildMuteFilter(segments)
-
-	// 0:V (capital) maps real video streams only, excluding attached-picture
-	// streams like cover-art/thumbnails. Mapping those makes ffmpeg report
-	// time=N/A, which freezes the progress bar at 0%.
-	return fmt.Sprintf("ffmpeg -i %q -map 0:V -map 0:a -af %q -c:v copy -c:a aac %q", inputVideo, filter, outputVideo)
-}
-
 // pickPath opens a file (or folder) chooser and calls onPicked with the
 // selected path. On macOS it uses the native open panel (sortable by Date
 // Added, Modified, etc. in List view); elsewhere it uses Fyne's built-in dialog.
@@ -1461,408 +1467,16 @@ func (app *SwearKillerApp) pickPath(prompt string, chooseFolder bool, onPicked f
 	if chooseFolder {
 		chooser = "choose folder"
 	}
-	// osascript blocks until the panel closes, so run it off the UI thread.
-	go func() {
-		script := fmt.Sprintf(`on run argv
+	app.runChooser(fmt.Sprintf(`on run argv
 	activate
 	return POSIX path of (%s with prompt (item 1 of argv))
-end run`, chooser)
-		output, err := exec.Command("osascript", "-e", script, prompt).Output()
-		if err != nil {
-			var exitErr *exec.ExitError
-			// "User canceled" (-128) is a normal cancel, not an error.
-			if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "-128") {
-				return
-			}
-			fyne.Do(func() {
-				app.log(fmt.Sprintf("Error opening file chooser: %v", err))
-			})
-			return
-		}
-		path := filepath.Clean(strings.TrimSpace(string(output)))
-		fyne.Do(func() {
-			onPicked(path)
-		})
-	}()
-}
-
-// handleVideoSelection processes video file selection and checks for embedded subtitles
-func (app *SwearKillerApp) handleVideoSelection(videoPath string) {
-	app.videoPath = videoPath
-	app.videoLabel.SetText(fmt.Sprintf("Selected: %s", filepath.Base(videoPath)))
-
-	// Check for a sidecar .srt with the same name as the video
-	sidecarSRT := strings.TrimSuffix(videoPath, filepath.Ext(videoPath)) + ".srt"
-	if _, err := os.Stat(sidecarSRT); err == nil {
-		app.srtPath = sidecarSRT
-		app.srtLabel.Importance = widget.SuccessImportance
-		app.srtLabel.TextStyle = fyne.TextStyle{Bold: true}
-		app.srtLabel.SetText(fmt.Sprintf("✅ Auto-loaded SRT: %s", filepath.Base(sidecarSRT)))
-		app.srtLabel.Refresh()
-		app.showSRTUploadOption()
-		app.log(fmt.Sprintf("Auto-loaded matching subtitle: %s", filepath.Base(sidecarSRT)))
-		app.updateProcessButton()
-		return
-	}
-
-	// Check for embedded subtitles
-	app.log("Checking for embedded subtitles...")
-	streams, err := detectEmbeddedSubtitles(videoPath)
-	if err != nil {
-		app.log(fmt.Sprintf("Error checking for subtitles: %v", err))
-		app.showSRTUploadOption()
-		return
-	}
-
-	if len(streams) == 0 {
-		app.log("No embedded subtitles found. Please upload an SRT file.")
-		app.showSRTUploadOption()
-		return
-	}
-
-	app.log(fmt.Sprintf("Found %d embedded subtitle stream(s):", len(streams)))
-	for i, stream := range streams {
-		app.log(fmt.Sprintf("  Track %d: %s", i+1, stream.Title))
-	}
-	app.showSubtitleSelectionDialog(streams)
-}
-
-// showSRTUploadOption shows the SRT upload button
-func (app *SwearKillerApp) showSRTUploadOption() {
-	app.srtButton.Show()
-	app.srtLabel.Show()
-}
-
-// showSubtitleSelectionDialog shows a dialog to select subtitle source
-func (app *SwearKillerApp) showSubtitleSelectionDialog(streams []SubtitleStream) {
-	var options []string
-
-	// Add embedded subtitle options with VLC-style formatting
-	for i, stream := range streams {
-		options = append(options, stream.Title)
-		_ = i // Keep for mapping back to stream index
-	}
-
-	// Add manual upload option
-	options = append(options, "📁 Upload SRT file manually")
-
-	// Create selection dialog
-	selectWidget := widget.NewSelect(options, func(selected string) {
-		// Auto-close the dialog when selection is made
-		// We'll handle this in the callback
-	})
-
-	content := container.NewVBox(
-		widget.NewLabel("Choose subtitle source:"),
-		selectWidget,
-	)
-
-	dialog := dialog.NewCustom("Subtitle Selection", "Cancel", content, app.myWindow)
-
-	// Always leave the manual SRT upload button available once this dialog
-	// closes, including when the user cancels without picking a track.
-	dialog.SetOnClosed(func() {
-		app.showSRTUploadOption()
-	})
-
-	// Override the select callback to auto-close dialog
-	selectWidget.OnChanged = func(selected string) {
-		dialog.Hide() // Close dialog immediately
-
-		if selected == "📁 Upload SRT file manually" {
-			app.showSRTUploadOption()
-			return
-		}
-
-		// Find selected stream index
-		for i, option := range options[:len(streams)] {
-			if option == selected {
-				app.extractAndUseEmbeddedSubtitle(streams[i])
-				break
-			}
-		}
-	}
-
-	dialog.Show()
-}
-
-// extractAndUseEmbeddedSubtitle extracts and uses an embedded subtitle
-func (app *SwearKillerApp) extractAndUseEmbeddedSubtitle(stream SubtitleStream) {
-	videoDir := filepath.Dir(app.videoPath)
-	srtPath := filepath.Join(videoDir, "extracted-srt.srt")
-
-	app.log(fmt.Sprintf("🎬 Selected: %s", stream.Title))
-	app.log(fmt.Sprintf("⚙️ Extracting subtitle track %d to %s...", stream.Index, srtPath))
-
-	err := extractEmbeddedSubtitle(app.videoPath, stream.Index, srtPath)
-	if err != nil {
-		app.log(fmt.Sprintf("❌ Error extracting subtitle: %v", err))
-		app.log("💡 Tip: Try using 'Upload SRT file manually' option")
-		app.showSRTUploadOption()
-		return
-	}
-
-	app.srtPath = srtPath
-	app.srtLabel.SetText(fmt.Sprintf("Using extracted: %s (%s)", stream.Language, filepath.Base(srtPath)))
-	app.log("✅ Subtitle extracted successfully!")
-	app.updateProcessButton()
-}
-
-// log adds a message to the log text area
-func (app *SwearKillerApp) log(message string) {
-	if app.logText == nil {
-		fmt.Printf("LOG: %s\n", message) // Fallback to console if UI not ready
-		return
-	}
-	current := app.logText.Text
-	if current != "" {
-		current += "\n"
-	}
-	app.logText.SetText(current + message)
-
-	// Auto-scroll to bottom to show latest content
-	app.logText.CursorRow = len(strings.Split(app.logText.Text, "\n"))
-}
-
-// clearLog clears the log text area
-func (app *SwearKillerApp) clearLog() {
-	app.logText.SetText("")
-}
-
-// updateProcessButton enables/disables the process button based on required inputs
-func (app *SwearKillerApp) updateProcessButton() {
-	// Safety check for nil pointers
-	if app.processBtn == nil || app.executeBtn == nil {
-		return
-	}
-
-	var canProcess bool
-	if app.autoOutput != nil && app.autoOutput.Checked {
-		// If auto output is enabled, only need SRT and video files
-		canProcess = app.srtPath != "" && app.videoPath != ""
-		if canProcess {
-			// Auto-generate output path
-			app.generateAutoOutputPath()
-		}
-	} else {
-		// Manual output selection required
-		canProcess = app.srtPath != "" && app.videoPath != "" && app.outputPath != ""
-	}
-
-	// Wrap UI updates in fyne.Do to ensure they run on the main thread
-	fyne.Do(func() {
-		if canProcess {
-			app.processBtn.Enable()
-		} else {
-			app.processBtn.Disable()
-		}
-
-		// Enable execute button only if we have a command
-		if app.lastCommand != "" && canProcess {
-			app.executeBtn.Enable()
-		} else {
-			app.executeBtn.Disable()
-		}
-	})
+end run`, chooser), []string{prompt}, onPicked)
 }
 
 // cleanOutputPath returns where a video's clean copy goes: the same folder,
 // with "-CLEAN" added to the name and an .mp4 extension.
 func cleanOutputPath(videoPath string) string {
 	return strings.TrimSuffix(videoPath, filepath.Ext(videoPath)) + "-CLEAN.mp4"
-}
-
-// generateAutoOutputPath creates output path based on input video with "-CLEAN" suffix
-func (app *SwearKillerApp) generateAutoOutputPath() {
-	if app.videoPath == "" || app.outputLabel == nil {
-		return
-	}
-
-	app.outputPath = cleanOutputPath(app.videoPath)
-	cleanFilename := filepath.Base(app.outputPath)
-
-	// Update the label on the main thread
-	fyne.Do(func() {
-		app.outputLabel.SetText(fmt.Sprintf("Output: %s", cleanFilename))
-	})
-}
-
-// processVideo runs the swear killing process
-func (app *SwearKillerApp) processVideo() {
-	app.clearLog()
-	app.log("Starting swear killer process...")
-
-	// Parse offset
-	offsetStr := app.offsetEntry.Text
-	if offsetStr == "" {
-		app.offset = 0.0
-	} else {
-		var err error
-		app.offset, err = strconv.ParseFloat(offsetStr, 64)
-		if err != nil {
-			app.log(fmt.Sprintf("Error: Invalid offset value: %v", err))
-			return
-		}
-	}
-
-	app.log(fmt.Sprintf("Using offset: %.1f seconds", app.offset))
-	app.log(fmt.Sprintf("Processing SRT: %s", app.srtPath))
-	app.log(fmt.Sprintf("Input video: %s", app.videoPath))
-	app.log(fmt.Sprintf("Output video: %s", app.outputPath))
-
-	cues, err := app.findSwearTimestamps(app.srtPath, app.swears, app.offset)
-	if err != nil {
-		app.log(fmt.Sprintf("Error processing SRT file: %v", err))
-		return
-	}
-
-	app.log(fmt.Sprintf("Found %d subtitle lines with swears", len(cues)))
-
-	if !app.wordLevelMute.Checked || len(cues) == 0 {
-		app.finishProcessing(wholeLineSegments(cues))
-		return
-	}
-
-	if problem := whisperSetupProblem(); problem != "" {
-		modelPath := whisperModelPath()
-		app.log(fmt.Sprintf("Word-level muting is unavailable (%s), so whole subtitle lines will be muted.\n"+
-			"To enable it, run these in Terminal:\n  brew install whisper-cpp\n  mkdir -p %q && curl -L -o %q %s",
-			problem, filepath.Dir(modelPath), modelPath, whisperModelURL))
-		app.finishProcessing(wholeLineSegments(cues))
-		return
-	}
-
-	app.processBtn.Disable()
-	app.executeBtn.Disable()
-	app.progressBar.Show()
-	app.progressLabel.SetText(fmt.Sprintf("Listening to %d lines to find exactly when each swear is said...", len(cues)))
-	app.progressLabel.Show()
-
-	videoPath := app.videoPath
-	patterns := compileSwearPatterns(app.swears)
-	go func() {
-		segments, pinpointed, err := pinpointSwearSegments(videoPath, cues, patterns)
-		fyne.Do(func() {
-			app.progressBar.Hide()
-			app.progressLabel.Hide()
-			if err != nil {
-				app.log(fmt.Sprintf("Speech recognition failed, muting whole subtitle lines instead: %v", err))
-				segments = wholeLineSegments(cues)
-			} else {
-				app.log(fmt.Sprintf("Pinpointed the swears in %d of %d lines; muting the whole line for the other %d (swear not clearly heard)",
-					pinpointed, len(cues), len(cues)-pinpointed))
-			}
-			app.finishProcessing(segments)
-		})
-	}()
-}
-
-// finishProcessing merges the mute segments and generates the FFmpeg command
-func (app *SwearKillerApp) finishProcessing(segments []Segment) {
-	// Merge overlapping segments
-	mergedSegments := mergeSegments(segments)
-	app.log(fmt.Sprintf("Merged to %d segments", len(mergedSegments)))
-
-	// Generate FFmpeg command
-	ffmpegCmd := generateFFmpegCommand(app.videoPath, app.outputPath, mergedSegments)
-	app.lastCommand = ffmpegCmd
-	app.lastSegments = mergedSegments
-	app.log("\n=== GENERATED FFMPEG COMMAND ===")
-	if ffmpegCmd == "" {
-		app.log("ERROR: Generated command is empty!")
-	} else {
-		app.log(ffmpegCmd)
-	}
-	app.log("=====================================")
-	app.log("\nClick 'Execute FFmpeg' to run the command automatically!")
-	app.updateProcessButton()
-}
-
-// executeFFmpeg runs the generated FFmpeg command
-func (app *SwearKillerApp) executeFFmpeg() {
-	// Add safety checks
-	if app.progressBar == nil || app.processBtn == nil || app.executeBtn == nil {
-		app.log("Error: UI components not initialized")
-		return
-	}
-
-	if app.lastCommand == "" {
-		app.log("Error: No FFmpeg command to execute")
-		return
-	}
-
-	app.log("\n=== Executing FFmpeg Command ===")
-	app.log("Starting video processing...")
-
-	app.progressBar.Show()
-
-	// Disable buttons during execution
-	app.processBtn.Disable()
-	app.executeBtn.Disable()
-
-	// Check if input files exist first
-	if _, err := os.Stat(app.videoPath); os.IsNotExist(err) {
-		app.log(fmt.Sprintf("Error: Input video file does not exist: %s", app.videoPath))
-		return
-	}
-
-	// Check if output directory exists and is writable
-	outputDir := filepath.Dir(app.outputPath)
-	if _, err := os.Stat(outputDir); os.IsNotExist(err) {
-		app.log(fmt.Sprintf("Error: Output directory does not exist: %s", outputDir))
-		return
-	}
-
-	if len(app.lastSegments) == 0 {
-		app.log("No swear segments to mute - nothing to do. Click 'Generate FFmpeg Command' first.")
-		app.progressBar.Hide()
-		app.enableButtons()
-		return
-	}
-
-	args := ffmpegCleanArgs(app.videoPath, app.outputPath, app.lastSegments)
-	app.log(fmt.Sprintf("Running: ffmpeg %s", strings.Join(args, " ")))
-
-	// Get video duration for progress calculation
-	duration, err := getVideoDuration(app.videoPath)
-	if err != nil {
-		app.log(fmt.Sprintf("Warning: Could not get video duration: %v", err))
-		duration = 0 // Fall back to spinner
-	}
-
-	if duration > 0 {
-		app.log(fmt.Sprintf("📹 Video duration: %.1f minutes", duration/60))
-		app.progressBar.Hide()
-		app.realProgressBar.SetValue(0)
-		app.realProgressBar.Show()
-		app.progressLabel.Show()
-		app.progressLabel.SetText("Preparing to process video...")
-	} else {
-		app.log("⏳ Processing video... This may take several minutes depending on video length.")
-	}
-
-	outputPath := app.outputPath
-	go func() {
-		err := runFFmpeg(args, duration, func(fraction, remaining float64) {
-			fyne.Do(func() {
-				app.realProgressBar.SetValue(fraction)
-				app.progressLabel.SetText(fmt.Sprintf("Processing: %.1f%% complete (%.1fs remaining)", fraction*100, remaining))
-			})
-		})
-		fyne.Do(func() {
-			app.progressBar.Hide()
-			app.realProgressBar.Hide()
-			app.progressLabel.Hide()
-			if err != nil {
-				app.log(fmt.Sprintf("❌ Error executing FFmpeg: %v", err))
-			} else {
-				app.log("✅ Video processing completed successfully!")
-				app.log(fmt.Sprintf("📁 Clean video saved to: %s", outputPath))
-				app.log("🎉 You can now play your clean video!")
-			}
-			app.enableButtons()
-		})
-	}()
 }
 
 // ffmpegCleanArgs builds ffmpeg arguments that copy the video untouched and
@@ -2103,10 +1717,8 @@ func findEpisodeSubtitles(videoPath, tempDir string) (srtPath, source string, er
 	return srtPath, "built-in subtitle track " + track.Title, nil
 }
 
-// cleanEpisode finds the swears in one video and writes its clean copy to
-// outputPath. FFmpeg writes to a ".partial" file that's only renamed once
-// finished, so quitting mid-way never leaves a half-done "-CLEAN" file that a
-// later run would mistake for finished.
+// cleanEpisode finds the swears in one episode and writes its clean copy to
+// outputPath.
 //
 // Subtitles that didn't come from the video itself are checked against the
 // audio first: small timing differences are fixed, and subtitles that don't
@@ -2168,166 +1780,9 @@ func (app *SwearKillerApp) cleanEpisode(videoPath, outputPath string, swears []s
 		allCues = shiftCues(allCues, offset)
 	}
 
-	cues := app.swearCues(allCues, swears, 0)
+	cues := swearCues(allCues, swears, 0)
 	logf(fmt.Sprintf("Found %d subtitle lines with swears", len(cues)))
-
-	segments := wholeLineSegments(cues)
-	if isWordLevel && len(cues) > 0 {
-		heard, pinpointed, err := pinpointSwearSegments(videoPath, cues, compileSwearPatterns(swears))
-		if err != nil {
-			logf(fmt.Sprintf("Speech recognition failed, muting whole subtitle lines instead: %v", err))
-		} else {
-			segments = heard
-			logf(fmt.Sprintf("Pinpointed the swears in %d of %d lines (whole line muted for the rest)", pinpointed, len(cues)))
-		}
-	}
-	segments = mergeSegments(segments)
-
-	duration, err := getVideoDuration(videoPath)
-	if err != nil {
-		duration = 0 // progress bar just won't move
-	}
-	ext := filepath.Ext(outputPath)
-	partialPath := strings.TrimSuffix(outputPath, ext) + ".partial" + ext
-	if err := runFFmpeg(ffmpegCleanArgs(videoPath, partialPath, segments), duration, onProgress); err != nil {
-		os.Remove(partialPath)
-		return err
-	}
-	return os.Rename(partialPath, outputPath)
-}
-
-// chooseFolderToClean asks for a show's folder and starts cleaning it.
-func (app *SwearKillerApp) chooseFolderToClean() {
-	app.pickPath("Choose a show's folder (its season folders are included)", true, app.confirmCleanFolder)
-}
-
-// confirmCleanFolder lists the episodes found under root and, once confirmed,
-// cleans those that don't have a "-CLEAN" copy yet.
-func (app *SwearKillerApp) confirmCleanFolder(root string) {
-	episodes, skippedExtras, err := findEpisodes(root)
-	if err != nil {
-		dialog.ShowError(fmt.Errorf("couldn't scan %s: %v", root, err), app.myWindow)
-		return
-	}
-	var todo []string
-	for _, episode := range episodes {
-		if !fileExists(cleanOutputPath(episode)) {
-			todo = append(todo, episode)
-		}
-	}
-
-	app.clearLog()
-	app.log(fmt.Sprintf("Folder: %s", root))
-	app.log(fmt.Sprintf("Found %d episodes: %d already cleaned, %d to do", len(episodes), len(episodes)-len(todo), len(todo)))
-	if skippedExtras > 0 {
-		app.log(fmt.Sprintf("Ignoring %d other videos without an episode number like S01E01 (featurettes, extras)", skippedExtras))
-	}
-	if len(todo) == 0 {
-		dialog.ShowInformation("Nothing to Clean", "Every video in this folder already has a -CLEAN copy.", app.myWindow)
-		return
-	}
-	relative := func(path string) string {
-		if rel, err := filepath.Rel(root, path); err == nil {
-			return rel
-		}
-		return path
-	}
-	for i, episode := range todo {
-		app.log(fmt.Sprintf("  %d. %s", i+1, relative(episode)))
-	}
-
-	message := widget.NewLabel(fmt.Sprintf("Clean %d videos, in order, from:\n%s\n\nto:\n%s\n\n"+
-		"Each clean copy is saved next to its original with \"-CLEAN\" added to the name. "+
-		"If one fails, you'll be asked whether to skip it or stop.",
-		len(todo), relative(todo[0]), relative(todo[len(todo)-1])))
-	message.Wrapping = fyne.TextWrapWord
-	confirm := dialog.NewCustomConfirm("Clean Whole Folder", "Start", "Cancel", message, func(isConfirmed bool) {
-		if isConfirmed {
-			app.cleanFolder(root, todo)
-		}
-	}, app.myWindow)
-	confirm.Resize(fyne.NewSize(560, 0))
-	confirm.Show()
-}
-
-// cleanFolder cleans each episode in order on a background goroutine.
-func (app *SwearKillerApp) cleanFolder(root string, episodes []string) {
-	offset := 0.0
-	if text := strings.TrimSpace(app.offsetEntry.Text); text != "" {
-		var err error
-		if offset, err = strconv.ParseFloat(text, 64); err != nil {
-			dialog.ShowError(fmt.Errorf("the time offset %q isn't a number", text), app.myWindow)
-			return
-		}
-	}
-	isWordLevel := app.wordLevelMute.Checked
-	if problem := whisperSetupProblem(); isWordLevel && problem != "" {
-		app.log(fmt.Sprintf("Word-level muting is unavailable (%s), so whole subtitle lines will be muted.", problem))
-		isWordLevel = false
-	}
-	swears := append([]string(nil), app.swears...)
-	var fetcher *subtitleFetcher
-	if app.subdlAPIKey != "" {
-		fetcher = newSubtitleFetcher(app.subdlAPIKey)
-	} else {
-		app.log("No SubDL API key in Settings, so missing subtitles won't be downloaded.")
-	}
-	app.setFolderRunning(true)
-
-	go func() {
-		var cleaned int
-		var skipped []string
-		isStopped := false
-		for i, video := range episodes {
-			name, _ := filepath.Rel(root, video)
-			status := fmt.Sprintf("Video %d of %d: %s", i+1, len(episodes), filepath.Base(video))
-			logf := func(message string) { fyne.Do(func() { app.log("   " + message) }) }
-			fyne.Do(func() {
-				app.log(fmt.Sprintf("\n▶ %d/%d  %s", i+1, len(episodes), name))
-				app.realProgressBar.SetValue(0)
-				app.progressLabel.SetText(status + "\nFinding swears...")
-			})
-
-			outputPath := cleanOutputPath(video)
-			err := app.cleanEpisode(video, outputPath, swears, offset, isWordLevel, fetcher, logf, func(fraction, remaining float64) {
-				fyne.Do(func() {
-					app.realProgressBar.SetValue(fraction)
-					app.progressLabel.SetText(fmt.Sprintf("%s\nMuting: %.0f%% (%.0fs left)", status, fraction*100, remaining))
-				})
-			})
-			if err == nil {
-				cleaned++
-				logf("✅ Saved " + filepath.Base(outputPath))
-				continue
-			}
-			logf(fmt.Sprintf("❌ Failed: %v", err))
-			if !app.askToSkipFailedEpisode(name, err) {
-				isStopped = true
-				break
-			}
-			skipped = append(skipped, name)
-		}
-
-		summary := fmt.Sprintf("Cleaned %d of %d videos.", cleaned, len(episodes))
-		if len(skipped) > 0 {
-			summary += fmt.Sprintf(" Skipped %d (see the log).", len(skipped))
-		}
-		if fetcher != nil && fetcher.downloads > 0 {
-			summary += fmt.Sprintf(" Used %d SubDL downloads.", fetcher.downloads)
-		}
-		if isStopped {
-			summary = "Stopped after a failure. " + summary + " Run the folder again to resume; finished videos are skipped."
-		}
-		fyne.CurrentApp().SendNotification(fyne.NewNotification("Swear Killer finished", summary))
-		fyne.Do(func() {
-			app.log("\n=== " + summary)
-			for _, name := range skipped {
-				app.log("   Skipped: " + name)
-			}
-			app.setFolderRunning(false)
-			dialog.ShowInformation("Folder Done", summary, app.myWindow)
-		})
-	}()
+	return muteSwears(videoPath, outputPath, cues, swears, isWordLevel, logf, onProgress)
 }
 
 // askToSkipFailedEpisode alerts the user that a video failed and blocks until
@@ -2348,33 +1803,6 @@ func (app *SwearKillerApp) askToSkipFailedEpisode(name string, err error) bool {
 		app.myWindow.RequestFocus()
 	})
 	return <-answer
-}
-
-// setFolderRunning locks the controls while a folder is being cleaned.
-func (app *SwearKillerApp) setFolderRunning(isRunning bool) {
-	for _, button := range []*widget.Button{app.folderButton, app.videoButton, app.srtButton, app.settingsBtn} {
-		if isRunning {
-			button.Disable()
-		} else {
-			button.Enable()
-		}
-	}
-	if isRunning {
-		app.processBtn.Disable()
-		app.executeBtn.Disable()
-		app.realProgressBar.SetValue(0)
-		app.realProgressBar.Show()
-		app.progressLabel.Show()
-		return
-	}
-	app.realProgressBar.Hide()
-	app.progressLabel.Hide()
-	app.updateProcessButton()
-}
-
-// enableButtons re-enables the buttons after execution
-func (app *SwearKillerApp) enableButtons() {
-	app.updateProcessButton()
 }
 
 // getVideoDuration gets the total duration of the video in seconds
@@ -2435,6 +1863,236 @@ func parseFFmpegProgress(line string) (float64, bool) {
 	return 0, false
 }
 
+// historySchema records every cleaning run (a folder, or one video) and each
+// video's result and log, so problems can be looked into later.
+//
+//	runs.outcome:  running, finished, stopped, interrupted
+//	videos.status: cleaning, cleaned, failed, interrupted
+const historySchema = `
+CREATE TABLE IF NOT EXISTS runs (
+	id          INTEGER PRIMARY KEY,
+	path        TEXT NOT NULL,
+	started_at  TEXT NOT NULL,
+	finished_at TEXT,
+	outcome     TEXT NOT NULL DEFAULT 'running',
+	summary     TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS videos (
+	id          INTEGER PRIMARY KEY,
+	run_id      INTEGER NOT NULL REFERENCES runs(id),
+	video_path  TEXT NOT NULL,
+	output_path TEXT NOT NULL,
+	started_at  TEXT NOT NULL,
+	finished_at TEXT,
+	status      TEXT NOT NULL DEFAULT 'cleaning',
+	error       TEXT NOT NULL DEFAULT '',
+	log         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS videos_by_run ON videos(run_id);`
+
+// historyDB is the cleaning history. Its write methods do nothing on a nil
+// *historyDB, which is how the app runs when the database couldn't be opened.
+type historyDB struct {
+	db      *sql.DB
+	onError func(error) // reports a failed save; cleaning carries on regardless
+}
+
+// historyPath is ~/Library/Application Support/swear-killer/history.db on macOS.
+func historyPath() (string, error) {
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(configDir, "swear-killer", "history.db"), nil
+}
+
+// openHistory opens the history database at path, creating it if needed.
+// Anything still marked in progress was cut off when the app last quit.
+func openHistory(path string, onError func(error)) (*historyDB, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	if err != nil {
+		return nil, err
+	}
+	// One connection, so a folder run's saves and the History window's reads
+	// take turns instead of failing with "database is locked".
+	db.SetMaxOpenConns(1)
+	now := historyNow()
+	_, err = db.Exec(historySchema)
+	if err == nil {
+		_, err = db.Exec(`UPDATE videos SET status = 'interrupted', finished_at = ? WHERE status = 'cleaning'`, now)
+	}
+	if err == nil {
+		_, err = db.Exec(`UPDATE runs SET outcome = 'interrupted', finished_at = ? WHERE outcome = 'running'`, now)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &historyDB{db: db, onError: onError}, nil
+}
+
+func historyNow() string { return time.Now().Format(time.RFC3339) }
+
+// save runs a write and returns the new row's ID for inserts.
+func (h *historyDB) save(query string, args ...any) int64 {
+	if h == nil {
+		return 0
+	}
+	result, err := h.db.Exec(query, args...)
+	if err != nil {
+		h.onError(err)
+		return 0
+	}
+	id, _ := result.LastInsertId()
+	return id
+}
+
+func (h *historyDB) startRun(path string) int64 {
+	return h.save(`INSERT INTO runs (path, started_at) VALUES (?, ?)`, path, historyNow())
+}
+
+func (h *historyDB) finishRun(runID int64, outcome, summary string) {
+	h.save(`UPDATE runs SET outcome = ?, summary = ?, finished_at = ? WHERE id = ?`, outcome, summary, historyNow(), runID)
+}
+
+func (h *historyDB) startVideo(runID int64, videoPath, outputPath string) int64 {
+	return h.save(`INSERT INTO videos (run_id, video_path, output_path, started_at) VALUES (?, ?, ?, ?)`,
+		runID, videoPath, outputPath, historyNow())
+}
+
+func (h *historyDB) finishVideo(videoID int64, status, errorText, log string) {
+	h.save(`UPDATE videos SET status = ?, error = ?, log = ?, finished_at = ? WHERE id = ?`,
+		status, errorText, log, historyNow(), videoID)
+}
+
+type runRecord struct {
+	ID               int64
+	Path             string
+	StartedAt        string
+	Outcome, Summary string
+	Cleaned, Failed  int
+}
+
+// recentRuns lists runs newest first; onlyProblems keeps just the runs with a
+// failed or interrupted video.
+func (h *historyDB) recentRuns(onlyProblems bool) ([]runRecord, error) {
+	rows, err := h.db.Query(`
+		SELECT r.id, r.path, r.started_at, r.outcome, r.summary,
+			COUNT(v.id) FILTER (WHERE v.status = 'cleaned'),
+			COUNT(v.id) FILTER (WHERE v.status IN ('failed', 'interrupted')) AS failed
+		FROM runs r LEFT JOIN videos v ON v.run_id = r.id
+		GROUP BY r.id
+		HAVING NOT ? OR failed > 0
+		ORDER BY r.id DESC
+		LIMIT 500`, onlyProblems)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var runs []runRecord
+	for rows.Next() {
+		var run runRecord
+		if err := rows.Scan(&run.ID, &run.Path, &run.StartedAt, &run.Outcome, &run.Summary, &run.Cleaned, &run.Failed); err != nil {
+			return nil, err
+		}
+		runs = append(runs, run)
+	}
+	return runs, rows.Err()
+}
+
+type videoRecord struct {
+	VideoPath, OutputPath string
+	StartedAt, FinishedAt string
+	Status, Error, Log    string
+}
+
+// runVideos lists a run's videos in the order they were cleaned.
+func (h *historyDB) runVideos(runID int64, onlyProblems bool) ([]videoRecord, error) {
+	rows, err := h.db.Query(`
+		SELECT video_path, output_path, started_at, IFNULL(finished_at, ''), status, error, log
+		FROM videos
+		WHERE run_id = ? AND (NOT ? OR status IN ('failed', 'interrupted'))
+		ORDER BY id`, runID, onlyProblems)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var videos []videoRecord
+	for rows.Next() {
+		var video videoRecord
+		if err := rows.Scan(&video.VideoPath, &video.OutputPath, &video.StartedAt, &video.FinishedAt,
+			&video.Status, &video.Error, &video.Log); err != nil {
+			return nil, err
+		}
+		videos = append(videos, video)
+	}
+	return videos, rows.Err()
+}
+
+var (
+	videoStatusText = map[string]string{
+		"cleaning":    "Being cleaned now",
+		"cleaned":     "Cleaned",
+		"failed":      "Failed",
+		"interrupted": "Interrupted: the app was closed while this was being cleaned",
+	}
+	runOutcomeText = map[string]string{"running": "in progress", "stopped": "stopped after a failure", "interrupted": "app was closed mid-run"}
+)
+
+func formatHistoryTime(stamp string) string {
+	parsed, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		return stamp
+	}
+	return parsed.Local().Format("Mon Jan 2 2006, 3:04 PM")
+}
+
+// historyTook returns how long from start to finish, or "" if unfinished.
+func historyTook(started, finished string) string {
+	start, err := time.Parse(time.RFC3339, started)
+	if err != nil {
+		return ""
+	}
+	end, err := time.Parse(time.RFC3339, finished)
+	if err != nil {
+		return ""
+	}
+	return end.Sub(start).String()
+}
+
+func describeRun(run runRecord) string {
+	parts := []string{formatHistoryTime(run.StartedAt), fmt.Sprintf("%d cleaned", run.Cleaned)}
+	if run.Failed > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed", run.Failed))
+	}
+	if note := runOutcomeText[run.Outcome]; note != "" {
+		parts = append(parts, note)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func describeVideo(video videoRecord) string {
+	var text strings.Builder
+	fmt.Fprintf(&text, "Started %s", formatHistoryTime(video.StartedAt))
+	if took := historyTook(video.StartedAt, video.FinishedAt); took != "" {
+		fmt.Fprintf(&text, " (took %s)", took)
+	}
+	fmt.Fprintf(&text, "\nVideo: %s", video.VideoPath)
+	if video.Status == "cleaned" {
+		fmt.Fprintf(&text, "\nClean copy: %s", video.OutputPath)
+	}
+	if video.Error != "" {
+		fmt.Fprintf(&text, "\n\nWhat went wrong:\n%s", video.Error)
+	}
+	if video.Log != "" {
+		fmt.Fprintf(&text, "\n\nLog:\n%s", strings.TrimSpace(video.Log))
+	}
+	return text.String()
+}
+
 // Settings structure for saving/loading configuration
 type Settings struct {
 	SwearWords  []string `json:"swear_words"`
@@ -2487,256 +2145,997 @@ func (app *SwearKillerApp) saveSettings() error {
 	return os.Chmod(settingsPath, 0600)
 }
 
-// showSettings displays the settings dialog
-func (app *SwearKillerApp) showSettings() {
-	// Create a large text area for editing swear words
-	swearText := widget.NewMultiLineEntry()
-	swearText.SetText(strings.Join(app.swears, "\n"))
-	swearText.Resize(fyne.NewSize(400, 300))
-
-	// Instructions label
-	instructions := widget.NewLabel("Edit swear words (one per line):")
-
-	// Scroll container for the text area
-	scroll := container.NewScroll(swearText)
-	scroll.SetMinSize(fyne.NewSize(400, 300))
-
-	subdlKeyEntry := widget.NewPasswordEntry()
-	subdlKeyEntry.SetText(app.subdlAPIKey)
-	subdlKeyEntry.SetPlaceHolder("Paste your SubDL API key")
-	keyPage, _ := url.Parse(subdlKeyPage)
-	subdlSection := container.NewVBox(
-		widget.NewLabel("SubDL API key (downloads missing subtitles during folder runs):"),
-		subdlKeyEntry,
-		widget.NewHyperlink("Get a free key at subdl.com/panel/api", keyPage),
-		widget.NewSeparator(),
-	)
-
-	// Buttons
-	saveBtn := widget.NewButton("Save", func() {
-		app.subdlAPIKey = strings.TrimSpace(subdlKeyEntry.Text)
-		// Parse the text and update swear words
-		text := strings.TrimSpace(swearText.Text)
-		if text == "" {
-			app.swears = []string{}
-		} else {
-			lines := strings.Split(text, "\n")
-			app.swears = []string{}
-			for _, line := range lines {
-				word := strings.TrimSpace(line)
-				if word != "" {
-					app.swears = append(app.swears, word)
-				}
-			}
-		}
-
-		// Save to file
-		if err := app.saveSettings(); err != nil {
-			dialog.ShowError(err, app.myWindow)
-		} else {
-			dialog.ShowInformation("Settings Saved",
-				fmt.Sprintf("Saved %d swear words to settings", len(app.swears)),
-				app.myWindow)
-		}
-	})
-
-	resetBtn := widget.NewButton("Reset to Defaults", func() {
-		// Reset to default swear words
-		app.swears = []string{"asshole", "cunt", "shit", "fuck", "fucker", "mother fucker", "bullshit", "fucking", "shithead", "cock", "jesus", "christ", "jesus christ", "goddammit", "goddamn", "god damn", "bitch", "dickhead"}
-		swearText.SetText(strings.Join(app.swears, "\n"))
-	})
-
-	cancelBtn := widget.NewButton("Cancel", func() {
-		// Just close the dialog - no changes
-	})
-
-	buttonContainer := container.NewHBox(saveBtn, resetBtn, cancelBtn)
-
-	content := container.NewVBox(
-		subdlSection,
-		instructions,
-		scroll,
-		buttonContainer,
-	)
-
-	// Create and show dialog
-	settingsDialog := dialog.NewCustom("Swear Words Settings", "Close", content, app.myWindow)
-	settingsDialog.Resize(fyne.NewSize(500, 560))
-	settingsDialog.Show()
-}
-
 func main() {
 	myApp := app.NewWithID("com.swear-killer.app")
 	myApp.SetIcon(nil) // You can add an icon later
+	myApp.Settings().SetTheme(appTheme{theme.DefaultTheme()})
+	buildMainWindow(myApp).ShowAndRun()
+}
 
+// appTheme is Fyne's default theme with a darker light-mode secondary text
+// color, so hints stay readable (4.5:1) on the white background.
+type appTheme struct{ fyne.Theme }
+
+func (t appTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNamePlaceHolder && variant == theme.VariantLight {
+		return color.NRGBA{R: 0x6b, G: 0x6b, B: 0x6b, A: 0xff}
+	}
+	return t.Theme.Color(name, variant)
+}
+
+// secondaryText is smaller, dimmer text for hints and supporting details.
+func secondaryText(text string) *widget.RichText {
+	rich := widget.NewRichText(&widget.TextSegment{Text: text, Style: widget.RichTextStyle{
+		ColorName: theme.ColorNamePlaceHolder,
+		SizeName:  theme.SizeNameCaptionText,
+	}})
+	rich.Wrapping = fyne.TextWrapWord
+	return rich
+}
+
+func setSecondaryText(rich *widget.RichText, text string) {
+	rich.Segments[0].(*widget.TextSegment).Text = text
+	rich.Refresh()
+	rich.Show()
+}
+
+// tightStack stacks a value over its secondary details. The negative padding
+// pulls the lines together past the text widgets' built-in inner padding.
+func tightStack(objects ...fyne.CanvasObject) *fyne.Container {
+	return container.New(layout.NewCustomPaddedVBoxLayout(-theme.InnerPadding()*0.75), objects...)
+}
+
+func formLabel(text string) *widget.Label {
+	return widget.NewLabelWithStyle(text, fyne.TextAlignTrailing, fyne.TextStyle{Bold: true})
+}
+
+// tildePath shortens a path in the home folder to start with "~".
+func tildePath(path string) string {
+	home, err := os.UserHomeDir()
+	if err == nil && strings.HasPrefix(path, home+string(filepath.Separator)) {
+		return "~" + strings.TrimPrefix(path, home)
+	}
+	return path
+}
+
+// formatTimeLeft turns seconds into "3 min left" or "40s left".
+func formatTimeLeft(seconds float64) string {
+	if seconds >= 60 {
+		return fmt.Sprintf("%.0f min left", math.Ceil(seconds/60))
+	}
+	return fmt.Sprintf("%.0fs left", seconds)
+}
+
+const (
+	modeVideo = "One video"
+	modeShow  = "A whole show"
+)
+
+// buildMainWindow creates the app's main window: Clean, History and Settings tabs.
+func buildMainWindow(myApp fyne.App) fyne.Window {
 	myWindow := myApp.NewWindow("Swear Killer")
-	myWindow.Resize(fyne.NewSize(700, 750)) // Make window narrower but taller
+	myWindow.Resize(fyne.NewSize(780, 760))
 
-	// Initialize app state
-	swearApp := &SwearKillerApp{
-		// Default swear words
-		swears:   []string{"asshole", "cunt", "shit", "fuck", "fucker", "mother fucker", "bullshit", "fucking", "shithead", "cock", "jesus", "christ", "jesus christ", "goddammit", "goddamn", "god damn", "bitch", "dickhead"},
+	app := &SwearKillerApp{
+		swears:   append([]string(nil), defaultSwears...),
 		myWindow: myWindow,
 	}
+	app.loadSettings()
 
-	// Load saved settings (will override defaults if settings file exists)
-	swearApp.loadSettings()
-
-	// Create UI elements
-	title := widget.NewLabelWithStyle("Swear Killer", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
-
-	// SRT file selection (initially hidden)
-	swearApp.srtLabel = widget.NewLabel("Subtitle source will be determined after video selection")
-	swearApp.srtButton = widget.NewButton("Select SRT File", func() {
-		swearApp.pickPath("Select SRT File", false, func(path string) {
-			swearApp.srtPath = path
-			swearApp.srtLabel.Importance = widget.MediumImportance
-			swearApp.srtLabel.TextStyle = fyne.TextStyle{}
-			swearApp.srtLabel.SetText(fmt.Sprintf("SRT: %s", filepath.Base(path)))
-			swearApp.srtLabel.Refresh()
-			swearApp.updateProcessButton()
+	cleanTab := app.buildCleanTab()
+	path, err := historyPath()
+	if err == nil {
+		app.history, err = openHistory(path, func(err error) {
+			fyne.Do(func() { app.log("⚠️ Couldn't save this to the cleaning history: " + err.Error()) })
 		})
+	}
+	if err != nil {
+		app.log(fmt.Sprintf("⚠️ The cleaning history couldn't be opened, so nothing will be recorded this session: %v", err))
+	}
+	historyTab, reloadHistory := app.buildHistoryTab()
+
+	tabs := container.NewAppTabs(
+		container.NewTabItem("Clean", cleanTab),
+		container.NewTabItem("History", historyTab),
+		container.NewTabItem("Settings", app.buildSettingsTab()),
+	)
+	tabs.OnSelected = func(tab *container.TabItem) {
+		if tab.Text == "History" {
+			reloadHistory()
+		}
+	}
+	myWindow.SetContent(tabs)
+	return myWindow
+}
+
+// buildCleanTab lays out choosing what to clean, the options, the Clean
+// button, progress, and the activity log.
+func (app *SwearKillerApp) buildCleanTab() fyne.CanvasObject {
+	app.videoName = widget.NewLabel("")
+	app.videoName.Truncation = fyne.TextTruncateEllipsis
+	app.videoName.Hide()
+	app.videoFolder = secondaryText("Choose a movie or episode to clean.")
+	app.chooseVideoBtn = widget.NewButton("Choose…", func() {
+		app.pickPath("Choose a video to clean", false, app.chooseVideo)
 	})
-	swearApp.srtButton.Hide() // Initially hidden
 
-	// Video file selection
-	swearApp.videoLabel = widget.NewLabel("No video file selected")
-	swearApp.videoButton = widget.NewButton("Select Video File", func() {
-		swearApp.pickPath("Select Video File", false, swearApp.handleVideoSelection)
+	app.subtitleSelect = widget.NewSelect(nil, func(string) { app.updateControls() })
+	app.subtitleSelect.PlaceHolder = "Choose a video first"
+	app.subtitleNote = secondaryText("")
+	app.subtitleNote.Hide()
+	app.chooseSRTBtn = widget.NewButton("Choose .srt…", func() {
+		app.pickPath("Choose the subtitles (.srt) for this video", false, app.chooseSRT)
 	})
 
-	swearApp.folderButton = widget.NewButton("Clean Whole Folder (TV Show Seasons)...", swearApp.chooseFolderToClean)
+	app.outputName = widget.NewLabel("")
+	app.outputName.Truncation = fyne.TextTruncateEllipsis
+	app.outputName.Hide()
+	app.outputFolder = secondaryText(`Next to the video, with "-CLEAN" added to the name.`)
+	app.changeOutputBtn = widget.NewButton("Change…", app.chooseOutput)
 
-	// Output file selection
-	swearApp.outputLabel = widget.NewLabel("Output will be auto-generated")
-	outputButton := widget.NewButton("Select Output Location", func() {
+	app.showName = widget.NewLabel("")
+	app.showName.Truncation = fyne.TextTruncateEllipsis
+	app.showName.Hide()
+	app.showFolder = secondaryText("Choose the show's folder. Season folders inside it are included.")
+	app.chooseShowBtn = widget.NewButton("Choose…", func() {
+		app.pickPath("Choose a show's folder (its season folders are included)", true, app.chooseShow)
+	})
+	app.episodesText = widget.NewLabel("")
+	app.episodesText.Wrapping = fyne.TextWrapWord
+	app.episodesText.Hide()
+	app.episodesNote = secondaryText("Episodes are found by the code in their names, like S01E01.")
+	app.showSubtitlesText = widget.NewLabel("")
+	app.showSubtitlesText.Wrapping = fyne.TextWrapWord
+	app.updateShowSubtitlesText()
+	showOutput := widget.NewLabel(`Next to each episode, with "-CLEAN" added to the name.`)
+	showOutput.Wrapping = fyne.TextWrapWord
+
+	app.offsetEntry = widget.NewEntry()
+	app.offsetEntry.SetPlaceHolder("0")
+	app.offsetEntry.Validator = func(text string) error {
+		if _, err := parseOffset(text); err != nil {
+			return errors.New("enter seconds, like -1.5")
+		}
+		return nil
+	}
+	app.offsetEntry.OnChanged = func(string) { app.updateControls() }
+	offsetField := container.NewGridWrap(fyne.NewSize(110, app.offsetEntry.MinSize().Height), app.offsetEntry)
+	timing := tightStack(container.NewHBox(offsetField, widget.NewLabel("seconds")),
+		secondaryText("Shifts the subtitles: negative is earlier, positive is later. Usually 0."))
+
+	app.wordLevelMute = widget.NewCheck("Only the swear word, not the whole subtitle line", nil)
+	mutingHint := "Speech recognition finds exactly when each swear is said."
+	if problem := whisperSetupProblem(); problem != "" {
+		mutingHint = fmt.Sprintf("Unavailable because %s, so whole lines are muted. Setup steps are in the log below.", problem)
+		app.log(whisperSetupSteps(problem))
+	} else {
+		app.wordLevelMute.SetChecked(true)
+	}
+	muting := tightStack(app.wordLevelMute, secondaryText(mutingHint))
+
+	chooseRow := func(button *widget.Button, value ...fyne.CanvasObject) fyne.CanvasObject {
+		return container.NewBorder(nil, nil, nil, container.NewVBox(button), tightStack(value...))
+	}
+	app.modeChoice = widget.NewRadioGroup([]string{modeVideo, modeShow}, func(string) { app.showMode() })
+	app.modeChoice.Horizontal = true
+	app.modeChoice.Required = true
+	sharedRows := []fyne.CanvasObject{formLabel("Timing"), timing, formLabel("Muting"), muting}
+	app.videoRows = append([]fyne.CanvasObject{
+		formLabel("Clean"), container.NewHBox(app.modeChoice),
+		formLabel("Video"), chooseRow(app.chooseVideoBtn, app.videoName, app.videoFolder),
+		formLabel("Subtitles"), chooseRow(app.chooseSRTBtn, app.subtitleSelect, app.subtitleNote),
+		formLabel("Save as"), chooseRow(app.changeOutputBtn, app.outputName, app.outputFolder),
+	}, sharedRows...)
+	app.showRows = append([]fyne.CanvasObject{
+		formLabel("Clean"), container.NewHBox(app.modeChoice),
+		formLabel("Show"), chooseRow(app.chooseShowBtn, app.showName, app.showFolder),
+		formLabel("Episodes"), tightStack(app.episodesText, app.episodesNote),
+		formLabel("Subtitles"), app.showSubtitlesText,
+		formLabel("Save as"), showOutput,
+	}, sharedRows...)
+	app.cleanForm = container.New(layout.NewFormLayout())
+
+	app.cleanBtn = widget.NewButton("Clean Video", app.startCleaning)
+	app.cleanBtn.Importance = widget.HighImportance
+	app.statusIcon = widget.NewIcon(nil)
+	app.statusIcon.Hide()
+	app.statusLabel = widget.NewLabel("")
+	app.statusLabel.Truncation = fyne.TextTruncateEllipsis // wrapping lines would grow into the progress bar
+	app.statusLabel.Hide()
+	app.progressBar = widget.NewProgressBar()
+	app.progressBar.Hide()
+	app.activityBar = widget.NewProgressBarInfinite()
+	app.activityBar.Hide()
+	app.activityBar.Stop()
+
+	if app.logText == nil {
+		app.logText = widget.NewLabel("")
+	}
+	app.logText.Wrapping = fyne.TextWrapWord
+	app.logText.Selectable = true
+	app.logScroll = container.NewVScroll(app.logText)
+	logBackground := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
+	logBackground.CornerRadius = theme.InputRadiusSize()
+	fyne.CurrentApp().Settings().AddListener(func(fyne.Settings) {
+		logBackground.FillColor = theme.Color(theme.ColorNameInputBackground)
+		logBackground.Refresh()
+	})
+
+	top := container.NewVBox(
+		app.cleanForm,
+		container.NewHBox(layout.NewSpacer(), app.cleanBtn),
+		container.NewVBox(container.NewBorder(nil, nil, app.statusIcon, nil, app.statusLabel), app.progressBar, app.activityBar),
+		widget.NewLabelWithStyle("Activity", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+	)
+	app.cleanTab = container.NewPadded(container.NewBorder(top, nil, nil, nil, container.NewStack(logBackground, app.logScroll)))
+	app.modeChoice.SetSelected(modeVideo)
+	return app.cleanTab
+}
+
+// showMode switches the form between cleaning one video and a whole show.
+func (app *SwearKillerApp) showMode() {
+	if app.isShowMode() {
+		app.cleanForm.Objects = app.showRows
+	} else {
+		app.cleanForm.Objects = app.videoRows
+	}
+	app.updateControls()
+}
+
+func (app *SwearKillerApp) isShowMode() bool { return app.modeChoice.Selected == modeShow }
+
+func whisperSetupSteps(problem string) string {
+	modelPath := whisperModelPath()
+	return fmt.Sprintf("Muting only the swear word is unavailable because %s. To turn it on, run these in Terminal, then reopen Swear Killer:\n"+
+		"  brew install whisper-cpp\n  mkdir -p %q && curl -L -o %q %s",
+		problem, filepath.Dir(modelPath), modelPath, whisperModelURL)
+}
+
+func parseOffset(text string) (float64, error) {
+	if text = strings.TrimSpace(text); text == "" {
+		return 0, nil
+	}
+	return strconv.ParseFloat(text, 64)
+}
+
+// updateControls enables each control only when it can be used right now,
+// and re-lays out the Clean tab for rows whose content changed.
+func (app *SwearKillerApp) updateControls() {
+	defer app.cleanTab.Refresh() // Fyne doesn't re-lay out a container when its contents grow, shrink, or appear
+	setEnabled := func(control fyne.Disableable, isEnabled bool) {
+		if isEnabled {
+			control.Enable()
+		} else {
+			control.Disable()
+		}
+	}
+	isIdle := !app.isRunning
+	_, offsetErr := parseOffset(app.offsetEntry.Text)
+	setEnabled(app.modeChoice, isIdle)
+	setEnabled(app.chooseVideoBtn, isIdle)
+	setEnabled(app.chooseSRTBtn, isIdle && app.videoPath != "")
+	setEnabled(app.subtitleSelect, isIdle && len(app.subtitleSelect.Options) > 0)
+	setEnabled(app.changeOutputBtn, isIdle && app.videoPath != "")
+	setEnabled(app.chooseShowBtn, isIdle)
+	setEnabled(app.offsetEntry, isIdle)
+	setEnabled(app.wordLevelMute, isIdle && whisperSetupProblem() == "")
+
+	if app.isShowMode() {
+		switch len(app.showTodo) {
+		case 0:
+			app.cleanBtn.SetText("Clean Episodes")
+		case 1:
+			app.cleanBtn.SetText("Clean 1 Episode")
+		default:
+			app.cleanBtn.SetText(fmt.Sprintf("Clean %d Episodes", len(app.showTodo)))
+		}
+		setEnabled(app.cleanBtn, isIdle && offsetErr == nil && len(app.showTodo) > 0)
+		return
+	}
+	app.cleanBtn.SetText("Clean Video")
+	setEnabled(app.cleanBtn, isIdle && offsetErr == nil && app.videoPath != "" && app.subtitleSelect.SelectedIndex() >= 0)
+}
+
+// log adds a line to the activity log and scrolls to it.
+func (app *SwearKillerApp) log(message string) {
+	if app.logText == nil {
+		app.logText = widget.NewLabel("")
+	}
+	if app.logText.Text != "" {
+		message = app.logText.Text + "\n" + message
+	}
+	app.logText.SetText(message)
+	if app.logScroll != nil {
+		app.logScroll.ScrollToBottom()
+	}
+}
+
+func (app *SwearKillerApp) clearLog() {
+	app.logText.SetText("")
+}
+
+// showStatus describes the work in progress above the log. A negative
+// fraction shows a busy bar for steps whose progress can't be measured.
+func (app *SwearKillerApp) showStatus(text string, fraction float64) {
+	app.statusIcon.Hide()
+	app.statusLabel.SetText(text)
+	app.statusLabel.Show()
+	if fraction < 0 {
+		app.progressBar.Hide()
+		app.activityBar.Show()
+		app.activityBar.Start()
+		app.cleanTab.Refresh()
+		return
+	}
+	app.activityBar.Stop()
+	app.activityBar.Hide()
+	app.progressBar.SetValue(fraction)
+	app.progressBar.Show()
+	app.cleanTab.Refresh()
+}
+
+// showResult replaces the progress bars with how the run ended.
+func (app *SwearKillerApp) showResult(text string, icon fyne.Resource) {
+	app.activityBar.Stop()
+	app.activityBar.Hide()
+	app.progressBar.Hide()
+	app.statusIcon.SetResource(icon)
+	app.statusIcon.Show()
+	app.statusLabel.SetText(text)
+	app.statusLabel.Show()
+	app.cleanTab.Refresh()
+}
+
+// setRunning locks the controls while cleaning.
+func (app *SwearKillerApp) setRunning(isRunning bool) {
+	app.isRunning = isRunning
+	app.updateControls()
+}
+
+// chooseVideo shows the picked video and finds the subtitles it can use.
+func (app *SwearKillerApp) chooseVideo(videoPath string) {
+	app.videoPath = videoPath
+	app.videoName.SetText(filepath.Base(videoPath))
+	app.videoName.Show()
+	setSecondaryText(app.videoFolder, tildePath(filepath.Dir(videoPath)))
+	app.setOutputPath(cleanOutputPath(videoPath))
+
+	app.subtitleChoices = nil
+	app.subtitleSelect.ClearSelected()
+	app.subtitleSelect.SetOptions(nil)
+	app.subtitleSelect.PlaceHolder = "Looking for subtitles…"
+	app.subtitleSelect.Refresh()
+	app.subtitleNote.Hide()
+	app.updateControls()
+
+	go func() {
+		choices, best, note := findSubtitleChoices(videoPath)
+		fyne.Do(func() {
+			if app.videoPath != videoPath {
+				return // another video was picked meanwhile
+			}
+			app.setSubtitleChoices(choices, best, note)
+		})
+	}()
+}
+
+// findSubtitleChoices lists an .srt next to the video and its built-in text
+// subtitle tracks, and which to use by default (-1 for none). note explains
+// when there are none.
+func findSubtitleChoices(videoPath string) (choices []subtitleChoice, best int, note string) {
+	best = -1
+	if sidecar := findSidecarSRT(videoPath); sidecar != "" {
+		choices = append(choices, subtitleChoice{label: filepath.Base(sidecar) + " (next to the video)", srtPath: sidecar})
+		best = 0
+	}
+	streams, err := detectEmbeddedSubtitles(videoPath)
+	if err != nil {
+		return choices, best, fmt.Sprintf("Couldn't read the video's built-in subtitles (%v).", err)
+	}
+	preferred, hasPreferred := pickTextSubtitleTrack(streams)
+	hasImageTracks := false
+	for i := range streams {
+		if !textSubtitleCodecs[streams[i].Codec] {
+			hasImageTracks = true
+			continue
+		}
+		if best < 0 && hasPreferred && streams[i].Index == preferred.Index {
+			best = len(choices)
+		}
+		choices = append(choices, subtitleChoice{label: "Built-in: " + streams[i].Title, track: &streams[i]})
+	}
+	switch {
+	case len(choices) > 0:
+	case hasImageTracks:
+		note = "The built-in subtitles are images, which can't be read as text. Choose an .srt file."
+	default:
+		note = "No subtitles found next to the video or built into it. Choose an .srt file."
+	}
+	return choices, best, note
+}
+
+func (app *SwearKillerApp) setSubtitleChoices(choices []subtitleChoice, best int, note string) {
+	app.subtitleChoices = choices
+	labels := make([]string, len(choices))
+	for i, choice := range choices {
+		labels[i] = choice.label
+	}
+	app.subtitleSelect.SetOptions(labels)
+	app.subtitleSelect.PlaceHolder = "Choose subtitles"
+	if len(choices) == 0 {
+		app.subtitleSelect.PlaceHolder = "None found"
+	}
+	if best >= 0 {
+		app.subtitleSelect.SetSelectedIndex(best)
+	} else {
+		app.subtitleSelect.ClearSelected()
+	}
+	app.subtitleSelect.Refresh()
+	if note != "" {
+		setSecondaryText(app.subtitleNote, note)
+	} else {
+		app.subtitleNote.Hide()
+	}
+	app.updateControls()
+}
+
+// chooseSRT adds a picked .srt to the Subtitles menu and selects it.
+func (app *SwearKillerApp) chooseSRT(srtPath string) {
+	for i, choice := range app.subtitleChoices {
+		if choice.srtPath == srtPath {
+			app.subtitleSelect.SetSelectedIndex(i)
+			return
+		}
+	}
+	choices := append([]subtitleChoice{{label: filepath.Base(srtPath), srtPath: srtPath}}, app.subtitleChoices...)
+	app.setSubtitleChoices(choices, 0, "")
+}
+
+func (app *SwearKillerApp) setOutputPath(outputPath string) {
+	app.outputPath = outputPath
+	app.outputName.SetText(filepath.Base(outputPath))
+	app.outputName.Show()
+	setSecondaryText(app.outputFolder, tildePath(filepath.Dir(outputPath)))
+}
+
+// chooseOutput asks where to save the clean copy.
+func (app *SwearKillerApp) chooseOutput() {
+	onPicked := func(outputPath string) {
+		validExtensions := []string{".mp4", ".mkv", ".mov", ".m4v"}
+		hasValidExtension := false
+		for _, ext := range validExtensions {
+			if strings.EqualFold(filepath.Ext(outputPath), ext) {
+				hasValidExtension = true
+			}
+		}
+		if !hasValidExtension {
+			outputPath += ".mp4"
+		}
+		app.setOutputPath(outputPath)
+	}
+	if runtime.GOOS != "darwin" {
 		d := dialog.NewFileSave(func(writer fyne.URIWriteCloser, err error) {
 			if err != nil || writer == nil {
 				return
 			}
-			defer writer.Close()
-			outputPath := writer.URI().Path()
-
-			// Ensure the output file has a proper extension
-			validExtensions := []string{".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v", ".3gp"}
-			hasValidExtension := false
-			lowerPath := strings.ToLower(outputPath)
-
-			for _, ext := range validExtensions {
-				if strings.HasSuffix(lowerPath, ext) {
-					hasValidExtension = true
-					break
-				}
-			}
-
-			if !hasValidExtension {
-				outputPath += ".mp4" // Default to MP4 if no valid extension
-			}
-
-			swearApp.outputPath = outputPath
-			swearApp.outputLabel.SetText(fmt.Sprintf("Output: %s", writer.URI().Name()))
-			swearApp.updateProcessButton()
-		}, myWindow)
+			writer.Close()
+			onPicked(writer.URI().Path())
+		}, app.myWindow)
+		d.SetFileName(filepath.Base(app.outputPath))
 		d.Resize(fyne.NewSize(900, 600))
 		d.Show()
-	})
+		return
+	}
+	app.runChooser(`on run argv
+	activate
+	return POSIX path of (choose file name with prompt (item 1 of argv) default name (item 2 of argv) default location (POSIX file (item 3 of argv)))
+end run`, []string{"Save the clean copy as", filepath.Base(app.outputPath), filepath.Dir(app.outputPath)}, onPicked)
+}
 
-	// Auto output checkbox (defined after outputButton)
-	swearApp.autoOutput = widget.NewCheck("Auto-generate output filename (adds '-CLEAN.mp4')", func(checked bool) {
-		if checked {
-			outputButton.Disable()
-			swearApp.outputLabel.SetText("Output will be auto-generated")
-		} else {
-			outputButton.Enable()
-			swearApp.outputLabel.SetText("No output file selected")
-			swearApp.outputPath = ""
+// chooseShow scans the picked folder for episodes and lists what's left to clean.
+func (app *SwearKillerApp) chooseShow(root string) {
+	episodes, skippedExtras, err := findEpisodes(root)
+	if err != nil {
+		dialog.ShowError(fmt.Errorf("couldn't look through %s: %v", root, err), app.myWindow)
+		return
+	}
+	var todo []string
+	for _, episode := range episodes {
+		if !fileExists(cleanOutputPath(episode)) {
+			todo = append(todo, episode)
 		}
-		swearApp.updateProcessButton()
+	}
+	app.showRoot, app.showTodo = root, todo
+	app.showName.SetText(filepath.Base(root))
+	app.showName.Show()
+	setSecondaryText(app.showFolder, tildePath(filepath.Dir(root)))
+
+	switch {
+	case len(episodes) == 0:
+		app.episodesText.SetText("No episodes found.")
+	case len(todo) == 0:
+		app.episodesText.SetText(fmt.Sprintf("All %d episodes are already cleaned.", len(episodes)))
+	case len(todo) == 1:
+		app.episodesText.SetText(fmt.Sprintf("1 to clean: %s", filepath.Base(todo[0])))
+	default:
+		first, last := episodeCode(filepath.Base(todo[0])), episodeCode(filepath.Base(todo[len(todo)-1]))
+		app.episodesText.SetText(fmt.Sprintf("%d to clean, %s to %s, in order", len(todo), first, last))
+	}
+	app.episodesText.Show()
+	var details []string
+	if done := len(episodes) - len(todo); done > 0 && len(todo) > 0 {
+		details = append(details, fmt.Sprintf("%d already cleaned", done))
+	}
+	switch {
+	case skippedExtras == 1:
+		details = append(details, "1 other video without an episode code (like S01E01) is skipped")
+	case skippedExtras > 1:
+		details = append(details, fmt.Sprintf("%d other videos without an episode code (like S01E01) are skipped", skippedExtras))
+	}
+	if len(episodes) == 0 {
+		details = append(details, "Episode files need a code like S01E01 in their names.")
+	}
+	if len(details) > 0 {
+		setSecondaryText(app.episodesNote, strings.Join(details, ". ")+".")
+	} else {
+		app.episodesNote.Hide()
+	}
+	app.updateControls()
+}
+
+func (app *SwearKillerApp) updateShowSubtitlesText() {
+	if app.subdlAPIKey == "" {
+		app.showSubtitlesText.SetText("Each episode's own subtitles (built in, or an .srt next to it). Add a SubDL key in Settings to download any that are missing.")
+		return
+	}
+	app.showSubtitlesText.SetText("Each episode's own subtitles, or downloaded from SubDL when it has none. Downloads are checked against the audio.")
+}
+
+func (app *SwearKillerApp) startCleaning() {
+	if app.isShowMode() {
+		app.cleanFolder(app.showRoot, app.showTodo)
+		return
+	}
+	app.cleanVideo()
+}
+
+// cleanRunOptions reads the options shared by both kinds of cleaning.
+func (app *SwearKillerApp) cleanRunOptions() (offset float64, isWordLevel bool, swears []string) {
+	offset, _ = parseOffset(app.offsetEntry.Text) // the Clean button is disabled while it's invalid
+	return offset, app.wordLevelMute.Checked && whisperSetupProblem() == "", append([]string(nil), app.swears...)
+}
+
+// cleanVideo cleans the chosen video with the chosen subtitles.
+func (app *SwearKillerApp) cleanVideo() {
+	offset, isWordLevel, swears := app.cleanRunOptions()
+	videoPath, outputPath := app.videoPath, app.outputPath
+	choice := app.subtitleChoices[app.subtitleSelect.SelectedIndex()]
+	name := filepath.Base(videoPath)
+
+	app.clearLog()
+	app.log("Video: " + videoPath)
+	app.log("Subtitles: " + choice.label)
+	app.log("Saving to: " + outputPath)
+	app.setRunning(true)
+	app.showStatus(fmt.Sprintf("Finding the swears in %s…", name), -1)
+
+	go func() {
+		runID := app.history.startRun(videoPath)
+		videoID := app.history.startVideo(runID, videoPath, outputPath)
+		var runLog strings.Builder
+		logf := func(message string) {
+			runLog.WriteString(message + "\n")
+			fyne.Do(func() { app.log(message) })
+		}
+		err := cleanWithSubtitles(videoPath, outputPath, choice, swears, offset, isWordLevel, logf, func(fraction, remaining float64) {
+			fyne.Do(func() {
+				app.showStatus(fmt.Sprintf("Muting %s, %s", name, formatTimeLeft(remaining)), fraction)
+			})
+		})
+
+		summary := "Saved " + filepath.Base(outputPath)
+		if err != nil {
+			app.history.finishVideo(videoID, "failed", err.Error(), runLog.String())
+			app.history.finishRun(runID, "finished", "Cleaned 0 of 1 videos.")
+			logf(fmt.Sprintf("❌ Failed: %v", err))
+			summary = "Couldn't clean " + name
+		} else {
+			logf("✅ " + summary)
+			app.history.finishVideo(videoID, "cleaned", "", runLog.String())
+			app.history.finishRun(runID, "finished", "Cleaned 1 of 1 videos.")
+		}
+		fyne.CurrentApp().SendNotification(fyne.NewNotification("Swear Killer finished", summary))
+		fyne.Do(func() {
+			if err != nil {
+				app.showResult(summary+". The log below says why.", theme.NewErrorThemedResource(theme.ErrorIcon()))
+			} else {
+				app.showResult(summary+".", theme.NewSuccessThemedResource(theme.ConfirmIcon()))
+			}
+			app.setRunning(false)
+		})
+	}()
+}
+
+// cleanWithSubtitles reads the chosen subtitles (extracting a built-in track
+// first) and writes the clean copy. With no swears found, nothing is written.
+func cleanWithSubtitles(videoPath, outputPath string, choice subtitleChoice, swears []string, offset float64, isWordLevel bool,
+	logf func(string), onProgress func(fraction, remaining float64)) error {
+	srtPath := choice.srtPath
+	if choice.track != nil {
+		tempDir, err := os.MkdirTemp("", "swear-killer-video-")
+		if err != nil {
+			return fmt.Errorf("creating temp folder: %v", err)
+		}
+		defer os.RemoveAll(tempDir)
+		srtPath = filepath.Join(tempDir, "subtitles.srt")
+		if err := extractEmbeddedSubtitle(videoPath, choice.track.Index, srtPath); err != nil {
+			return fmt.Errorf("couldn't read the built-in subtitles (%v). Choose an .srt file instead", err)
+		}
+	}
+	allCues, err := parseSRTFile(srtPath)
+	if err != nil {
+		return err
+	}
+	cues := swearCues(allCues, swears, offset)
+	logf(fmt.Sprintf("Found %d subtitle lines with swears", len(cues)))
+	if len(cues) == 0 {
+		return errors.New("no swears were found in the subtitles, so no clean copy was made. If the video does have swearing, check that the subtitles are the right ones and in English")
+	}
+	return muteSwears(videoPath, outputPath, cues, swears, isWordLevel, logf, onProgress)
+}
+
+// muteSwears writes outputPath: the video with each swear in cues muted, either
+// just the word (isWordLevel) or the whole subtitle line. FFmpeg writes to a
+// ".partial" file that's renamed once finished, so quitting mid-way never
+// leaves a half-done "-CLEAN" file that a later run would mistake for finished.
+func muteSwears(videoPath, outputPath string, cues []SwearCue, swears []string, isWordLevel bool,
+	logf func(string), onProgress func(fraction, remaining float64)) error {
+	segments := wholeLineSegments(cues)
+	if isWordLevel && len(cues) > 0 {
+		heard, pinpointed, err := pinpointSwearSegments(videoPath, cues, compileSwearPatterns(swears))
+		if err != nil {
+			logf(fmt.Sprintf("Speech recognition failed, muting whole subtitle lines instead: %v", err))
+		} else {
+			segments = heard
+			logf(fmt.Sprintf("Pinpointed the swears in %d of %d lines (whole line muted for the rest)", pinpointed, len(cues)))
+		}
+	}
+	segments = mergeSegments(segments)
+
+	duration, err := getVideoDuration(videoPath)
+	if err != nil {
+		duration = 0 // progress bar just won't move
+	}
+	ext := filepath.Ext(outputPath)
+	partialPath := strings.TrimSuffix(outputPath, ext) + ".partial" + ext
+	if err := runFFmpeg(ffmpegCleanArgs(videoPath, partialPath, segments), duration, onProgress); err != nil {
+		os.Remove(partialPath)
+		return err
+	}
+	return os.Rename(partialPath, outputPath)
+}
+
+// cleanFolder cleans each episode in order on a background goroutine.
+func (app *SwearKillerApp) cleanFolder(root string, episodes []string) {
+	offset, isWordLevel, swears := app.cleanRunOptions()
+	app.clearLog()
+	app.log(fmt.Sprintf("Show: %s", root))
+	if app.wordLevelMute.Checked && !isWordLevel {
+		app.log("Muting whole subtitle lines, because speech recognition isn't set up.")
+	}
+	var fetcher *subtitleFetcher
+	if app.subdlAPIKey != "" {
+		fetcher = newSubtitleFetcher(app.subdlAPIKey)
+	} else {
+		app.log("No SubDL API key in Settings, so missing subtitles won't be downloaded.")
+	}
+	app.setRunning(true)
+
+	go func() {
+		runID := app.history.startRun(root)
+		var cleaned int
+		var skipped []string
+		isStopped := false
+		for i, video := range episodes {
+			name, _ := filepath.Rel(root, video)
+			status := fmt.Sprintf("Episode %d of %d: %s", i+1, len(episodes), filepath.Base(video))
+			var episodeLog strings.Builder
+			logf := func(message string) {
+				episodeLog.WriteString(message + "\n")
+				fyne.Do(func() { app.log("   " + message) })
+			}
+			fyne.Do(func() {
+				app.log(fmt.Sprintf("\n▶ %d/%d  %s", i+1, len(episodes), name))
+				app.showStatus(status+"\nFinding the swears…", -1)
+			})
+
+			outputPath := cleanOutputPath(video)
+			videoID := app.history.startVideo(runID, video, outputPath)
+			err := app.cleanEpisode(video, outputPath, swears, offset, isWordLevel, fetcher, logf, func(fraction, remaining float64) {
+				fyne.Do(func() {
+					app.showStatus(fmt.Sprintf("%s\nMuting, %s", status, formatTimeLeft(remaining)), fraction)
+				})
+			})
+			if err == nil {
+				cleaned++
+				logf("✅ Saved " + filepath.Base(outputPath))
+				app.history.finishVideo(videoID, "cleaned", "", episodeLog.String())
+				continue
+			}
+			app.history.finishVideo(videoID, "failed", err.Error(), episodeLog.String())
+			logf(fmt.Sprintf("❌ Failed: %v", err))
+			if !app.askToSkipFailedEpisode(name, err) {
+				isStopped = true
+				break
+			}
+			skipped = append(skipped, name)
+		}
+
+		summary := fmt.Sprintf("Cleaned %d of %d episodes.", cleaned, len(episodes))
+		if len(skipped) > 0 {
+			summary += fmt.Sprintf(" Skipped %d (see the log).", len(skipped))
+		}
+		if fetcher != nil && fetcher.downloads > 0 {
+			summary += fmt.Sprintf(" Used %d SubDL downloads.", fetcher.downloads)
+		}
+		if isStopped {
+			app.history.finishRun(runID, "stopped", summary)
+			summary = "Stopped after a failure. " + summary
+		} else {
+			app.history.finishRun(runID, "finished", summary)
+		}
+		fyne.CurrentApp().SendNotification(fyne.NewNotification("Swear Killer finished", summary))
+		fyne.Do(func() {
+			app.log("\n=== " + summary)
+			if isStopped {
+				app.log("Clean the show again to resume; finished episodes are skipped.")
+			}
+			for _, name := range skipped {
+				app.log("   Skipped: " + name)
+			}
+			icon := theme.NewSuccessThemedResource(theme.ConfirmIcon())
+			if isStopped || len(skipped) > 0 {
+				icon = theme.NewWarningThemedResource(theme.WarningIcon())
+			}
+			app.showResult(summary, icon)
+			app.setRunning(false)
+			app.chooseShow(root)
+		})
+	}()
+}
+
+// runChooser runs an AppleScript file panel off the UI thread (osascript
+// blocks until it closes) and calls onPicked with the chosen path.
+func (app *SwearKillerApp) runChooser(script string, args []string, onPicked func(path string)) {
+	go func() {
+		output, err := exec.Command("osascript", append([]string{"-e", script}, args...)...).Output()
+		if err != nil {
+			var exitErr *exec.ExitError
+			// "User canceled" (-128) is a normal cancel, not an error.
+			if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "-128") {
+				return
+			}
+			fyne.Do(func() { app.log(fmt.Sprintf("Error opening file chooser: %v", err)) })
+			return
+		}
+		path := filepath.Clean(strings.TrimSpace(string(output)))
+		fyne.Do(func() { onPicked(path) })
+	}()
+}
+
+func videoStatusIcon(status string) fyne.Resource {
+	switch status {
+	case "cleaned":
+		return theme.NewSuccessThemedResource(theme.ConfirmIcon())
+	case "failed":
+		return theme.NewErrorThemedResource(theme.ErrorIcon())
+	case "interrupted":
+		return theme.NewWarningThemedResource(theme.WarningIcon())
+	}
+	return theme.NewPrimaryThemedResource(theme.MediaPlayIcon())
+}
+
+func runStatusIcon(run runRecord) fyne.Resource {
+	switch {
+	case run.Outcome == "running":
+		return theme.NewPrimaryThemedResource(theme.MediaPlayIcon())
+	case run.Failed > 0 || run.Outcome != "finished":
+		return theme.NewWarningThemedResource(theme.WarningIcon())
+	}
+	return theme.NewSuccessThemedResource(theme.ConfirmIcon())
+}
+
+// buildHistoryTab lists past runs. Picking a run lists its videos, and picking
+// a video shows what happened to it, including any error. reload re-reads the
+// database.
+func (app *SwearKillerApp) buildHistoryTab() (content fyne.CanvasObject, reload func()) {
+	if app.history == nil {
+		unavailable := widget.NewLabel("The cleaning history couldn't be opened. The log on the Clean tab says why.")
+		unavailable.Wrapping = fyne.TextWrapWord
+		return container.NewPadded(unavailable), func() {}
+	}
+
+	var runs []runRecord
+	var videos []videoRecord
+	var selectedRunID int64
+	showError := func(err error) {
+		dialog.ShowError(fmt.Errorf("couldn't read the cleaning history: %v", err), app.myWindow)
+	}
+
+	detailsTitle := widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	detailsTitle.Wrapping = fyne.TextWrapWord
+	detailsIcon := widget.NewIcon(nil)
+	detailsStatus := widget.NewLabel("")
+	detailsStatus.Wrapping = fyne.TextWrapWord
+	detailsBody := widget.NewLabel("")
+	detailsBody.Wrapping = fyne.TextWrapWord
+	detailsBody.Selectable = true
+	showDetails := func(title string, icon fyne.Resource, status, body string) {
+		detailsTitle.SetText(title)
+		detailsIcon.SetResource(icon)
+		detailsIcon.Hidden = icon == nil
+		detailsStatus.SetText(status)
+		detailsStatus.Hidden = status == ""
+		detailsBody.SetText(body)
+	}
+	details := container.NewVScroll(container.NewVBox(
+		detailsTitle,
+		container.NewBorder(nil, nil, container.NewCenter(detailsIcon), nil, detailsStatus),
+		detailsBody,
+	))
+
+	videoList := widget.NewList(
+		func() int { return len(videos) },
+		func() fyne.CanvasObject {
+			name := widget.NewLabel("")
+			name.Truncation = fyne.TextTruncateEllipsis
+			return container.NewBorder(nil, nil, widget.NewIcon(nil), nil, name)
+		},
+		func(id widget.ListItemID, item fyne.CanvasObject) {
+			row := item.(*fyne.Container).Objects
+			row[0].(*widget.Label).SetText(filepath.Base(videos[id].VideoPath))
+			row[1].(*widget.Icon).SetResource(videoStatusIcon(videos[id].Status))
+		},
+	)
+	videoList.OnSelected = func(id widget.ListItemID) {
+		video := videos[id]
+		showDetails(filepath.Base(video.VideoPath), videoStatusIcon(video.Status), videoStatusText[video.Status], describeVideo(video))
+	}
+
+	onlyProblems := widget.NewCheck("Show only problems", nil)
+	runList := widget.NewList(
+		func() int { return len(runs) },
+		func() fyne.CanvasObject {
+			name := widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+			name.Truncation = fyne.TextTruncateEllipsis
+			summary := secondaryText("")
+			summary.Wrapping = fyne.TextWrapOff
+			summary.Truncation = fyne.TextTruncateEllipsis
+			return container.NewBorder(nil, nil, widget.NewIcon(nil), nil, tightStack(name, summary))
+		},
+		func(id widget.ListItemID, item fyne.CanvasObject) {
+			row := item.(*fyne.Container).Objects
+			lines := row[0].(*fyne.Container).Objects
+			lines[0].(*widget.Label).SetText(filepath.Base(runs[id].Path))
+			setSecondaryText(lines[1].(*widget.RichText), describeRun(runs[id]))
+			row[1].(*widget.Icon).SetResource(runStatusIcon(runs[id]))
+		},
+	)
+	runList.OnSelected = func(id widget.ListItemID) {
+		run := runs[id]
+		selectedRunID = run.ID
+		var err error
+		if videos, err = app.history.runVideos(run.ID, onlyProblems.Checked); err != nil {
+			showError(err)
+		}
+		videoList.UnselectAll()
+		videoList.Refresh()
+		videoList.ScrollToTop()
+		showDetails(filepath.Base(run.Path), runStatusIcon(run), describeRun(run),
+			fmt.Sprintf("%s\n\n%s\n\nPick a video above to see what happened to it.", run.Path, run.Summary))
+		if len(videos) == 1 {
+			videoList.Select(0)
+		}
+	}
+
+	reload = func() {
+		var err error
+		if runs, err = app.history.recentRuns(onlyProblems.Checked); err != nil {
+			showError(err)
+		}
+		videos = nil
+		runList.UnselectAll()
+		runList.Refresh()
+		videoList.Refresh()
+		switch {
+		case len(runs) == 0 && onlyProblems.Checked:
+			showDetails("No problems", nil, "", "Every video so far was cleaned without errors.")
+		case len(runs) == 0:
+			showDetails("Nothing cleaned yet", nil, "", "Each video or show you clean is recorded here, including what went wrong if something fails.")
+		default:
+			showDetails("", nil, "", "Pick a run on the left to see its videos.")
+		}
+		for i, run := range runs {
+			if run.ID == selectedRunID {
+				runList.Select(i)
+				return
+			}
+		}
+		if len(runs) > 0 {
+			runList.Select(0) // the latest run
+		}
+	}
+	onlyProblems.OnChanged = func(bool) { reload() }
+
+	toolbar := container.NewBorder(nil, nil, nil, widget.NewButtonWithIcon("Refresh", theme.ViewRefreshIcon(), reload), onlyProblems)
+	videoPane := container.NewVSplit(videoList, details)
+	videoPane.Offset = 0.35
+	panes := container.NewHSplit(runList, videoPane)
+	panes.Offset = 0.34
+	return container.NewPadded(container.NewBorder(toolbar, nil, nil, nil, panes)), reload
+}
+
+// parseSwearList reads the swear list editor: one word or phrase per line.
+func parseSwearList(text string) []string {
+	swears := []string{}
+	for _, line := range strings.Split(text, "\n") {
+		if word := strings.TrimSpace(line); word != "" {
+			swears = append(swears, word)
+		}
+	}
+	return swears
+}
+
+// buildSettingsTab edits the SubDL key and swear list. Changes are saved as
+// they're made.
+func (app *SwearKillerApp) buildSettingsTab() fyne.CanvasObject {
+	saveProblem := widget.NewLabel("")
+	saveProblem.Importance = widget.DangerImportance
+	saveProblem.Wrapping = fyne.TextWrapWord
+	saveProblem.Hide()
+	save := func() {
+		if err := app.saveSettings(); err != nil {
+			saveProblem.SetText(fmt.Sprintf("Couldn't save your settings: %v", err))
+			saveProblem.Show()
+			return
+		}
+		saveProblem.Hide()
+	}
+
+	keyEntry := widget.NewPasswordEntry()
+	keyEntry.SetText(app.subdlAPIKey)
+	keyEntry.SetPlaceHolder("Paste your SubDL API key")
+	keyEntry.OnChanged = func(text string) {
+		app.subdlAPIKey = strings.TrimSpace(text)
+		app.updateShowSubtitlesText()
+		save()
+	}
+	keyPage, _ := url.Parse(subdlKeyPage)
+
+	swearEntry := widget.NewMultiLineEntry()
+	swearEntry.SetText(strings.Join(app.swears, "\n"))
+	swearEntry.OnChanged = func(text string) {
+		app.swears = parseSwearList(text)
+		save()
+	}
+	resetButton := widget.NewButton("Reset to Defaults", func() {
+		swearEntry.SetText(strings.Join(defaultSwears, "\n"))
 	})
-	swearApp.autoOutput.SetChecked(true) // Default to auto-generate
-	outputButton.Disable()               // Start disabled since auto-generate is default
 
-	// Offset control
-	offsetLabel := widget.NewLabel("Time Offset (seconds):")
-	swearApp.offsetEntry = widget.NewEntry()
-	swearApp.offsetEntry.SetPlaceHolder("0.0 (negative = earlier, positive = later)")
-
-	swearApp.wordLevelMute = widget.NewCheck("Mute only the swear word, not the whole subtitle line (uses speech recognition)", nil)
-	swearApp.wordLevelMute.SetChecked(true)
-
-	// Process button
-	swearApp.processBtn = widget.NewButton("Generate FFmpeg Command", swearApp.processVideo)
-	swearApp.processBtn.Disable()
-
-	// Execute button
-	swearApp.executeBtn = widget.NewButton("Execute FFmpeg", swearApp.executeFFmpeg)
-	swearApp.executeBtn.Disable()
-
-	// Settings button
-	swearApp.settingsBtn = widget.NewButton("Settings", swearApp.showSettings)
-
-	// Progress bars
-	swearApp.progressBar = widget.NewProgressBarInfinite()
-	swearApp.progressBar.Hide()
-
-	swearApp.realProgressBar = widget.NewProgressBar()
-	swearApp.realProgressBar.SetValue(0) // Initialize to 0%
-	swearApp.realProgressBar.Hide()
-
-	swearApp.progressLabel = widget.NewLabel("")
-	swearApp.progressLabel.Hide()
-
-	// Log text area
-	swearApp.logText = widget.NewMultiLineEntry()
-	swearApp.logText.SetPlaceHolder("Process log will appear here...")
-	swearApp.logText.Wrapping = fyne.TextWrapWord // Enable word wrapping to prevent horizontal scroll
-	logScroll := container.NewScroll(swearApp.logText)
-	logScroll.SetMinSize(fyne.NewSize(400, 150))
-
-	// Layout
-	fileSection := container.NewVBox(
-		swearApp.videoButton, swearApp.videoLabel,
-		swearApp.folderButton,
-		swearApp.srtButton, swearApp.srtLabel,
-		swearApp.autoOutput,
-		outputButton, swearApp.outputLabel,
-	)
-
-	offsetSection := container.NewVBox(
-		offsetLabel,
-		swearApp.offsetEntry,
-		swearApp.wordLevelMute,
-	)
-
-	buttonSection := container.NewHBox(
-		swearApp.processBtn,
-		swearApp.executeBtn,
-		swearApp.settingsBtn,
-	)
-
-	progressSection := container.NewVBox(
-		swearApp.progressBar,
-		swearApp.realProgressBar,
-		swearApp.progressLabel,
-	)
-
-	controls := container.NewVBox(
-		title,
+	heading := func(text string) *widget.Label {
+		return widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	}
+	top := container.NewVBox(
+		heading("SubDL API key"),
+		tightStack(
+			keyEntry,
+			secondaryText("Used to download subtitles for episodes that have none when cleaning a show."),
+		),
+		widget.NewHyperlink("Get a free key at subdl.com", keyPage),
 		widget.NewSeparator(),
-		fileSection,
-		widget.NewSeparator(),
-		offsetSection,
-		widget.NewSeparator(),
-		buttonSection,
-		progressSection,
-		widget.NewSeparator(),
-		widget.NewLabel("Output Log:"),
+		heading("Swear words"),
+		secondaryText(`One word or phrase per line. Only whole words match, so "ass" won't mute "class".`),
 	)
-
-	// The log fills whatever space is left, so it grows/shrinks as the window
-	// is resized from its edges or corners.
-	content := container.NewBorder(controls, nil, nil, nil, logScroll)
-
-	myWindow.SetContent(container.NewPadded(content))
-	myWindow.ShowAndRun()
+	bottom := container.NewBorder(nil, nil, nil, resetButton, saveProblem)
+	return container.NewPadded(container.NewBorder(top, bottom, nil, nil, swearEntry))
 }

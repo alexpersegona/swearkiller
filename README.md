@@ -74,28 +74,24 @@ go build -o swear-killer main.go
    ./swear-killer-gui
    ```
 
-2. **Select Video File**
-   - Click "Select Video File" button
-   - Choose your video file (supports .mkv, .mp4, .avi, .mov, etc.)
-   - The app will automatically check for embedded subtitles
+2. **Clean tab: one video**
+   - Choose **One video**, then click **Choose…** next to Video
+   - Subtitles are picked automatically: an `.srt` next to the video, or its built-in English text track. Use the menu to pick another track, or **Choose .srt…** for a downloaded file
+   - The clean copy is saved next to the video with "-CLEAN" added; click **Change…** to save it elsewhere
+   - Click **Clean Video** and watch the progress bar and Activity log
 
-3. **Choose Subtitle Source**
-   - If embedded subtitles are found, you'll see options like:
-     - `English - [English]`
-     - `SDH - [English]` (for hearing impaired)
-     - `Latin American - [Spanish]`
-     - `📁 Upload SRT file manually`
-   - Select your preferred subtitle track or upload an external SRT file
+3. **Clean tab: a whole show**
+   - Choose **A whole show**, then pick the show's folder (season folders inside it are included)
+   - Episodes are found by codes like `S01E01` and cleaned in order; ones that already have a "-CLEAN" copy are skipped
+   - Click **Clean N Episodes**. If one fails, you're asked whether to skip it or stop
 
-4. **Configure Settings** (Optional)
-   - Click "Settings" to customize the swear word list
-   - Adjust time offset if needed (negative values make cuts earlier)
+4. **Options**
+   - **Timing** shifts the subtitles if they're out of sync (negative is earlier)
+   - **Muting** mutes only the swear word using speech recognition (whisper-cpp), or the whole subtitle line when off
 
-5. **Generate and Execute**
-   - The output location is auto-generated (adds "-CLEAN" to filename)
-   - Click "Generate FFmpeg Command" to create the processing command
-   - Click "Execute FFmpeg" to start processing
-   - Watch the real-time progress bar
+5. **History tab**: every run and video, with the error and log for anything that failed
+
+6. **Settings tab**: your SubDL API key (downloads missing subtitles for shows) and the swear word list. Changes save as you make them
 
 ### Command-Line Usage
 
@@ -125,8 +121,8 @@ The app automatically detects embedded subtitles in these common formats:
 - **ASS/SSA**
 - **WebVTT**
 - **MOV Text**
-- **DVD Subtitles**
-- **PGS/Blu-ray subtitles**
+
+Image-based subtitles (DVD and PGS/Blu-ray) can't be read as text; use an `.srt` file for those videos.
 
 ## How It Works
 
@@ -138,7 +134,7 @@ The app automatically detects embedded subtitles in these common formats:
 
 ## Default Swear Words
 
-The application comes with a built-in list of common profanity. You can customize this list through the Settings dialog in the GUI version.
+The application comes with a built-in list of common profanity. You can customize this list in the GUI's Settings tab.
 
 ## File Structure
 
