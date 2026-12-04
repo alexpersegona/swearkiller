@@ -56,6 +56,20 @@ go build -o swear-killer-gui gui.go
 go build -o swear-killer main.go
 ```
 
+### Install as a macOS App (optional)
+This puts Swear Killer in Launchpad, Spotlight and the Dock:
+```bash
+# One-time: install the Fyne packaging tool
+go install fyne.io/tools/cmd/fyne@latest
+
+# Build, package and install (run again after any code change)
+go build -o swear-killer-gui gui.go
+fyne package --os darwin --executable swear-killer-gui
+rm -rf "/Applications/Swear Killer.app" && mv "Swear Killer.app" /Applications/
+```
+The app name, icon and version come from `FyneApp.toml`. FFmpeg and whisper-cpp
+stay separate Homebrew installs; the app tells you if FFmpeg is missing.
+
 ### Run the Application
 ```bash
 # Launch the GUI

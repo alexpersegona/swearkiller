@@ -20,6 +20,7 @@ go.work
 # Built binaries
 swear-killer
 swear-killer-gui
+*.app/
 
 # macOS system files
 .DS_Store

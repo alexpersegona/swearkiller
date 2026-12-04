@@ -54,6 +54,27 @@ type SubtitleStream struct {
 // defaultSwears is the swear list until it's edited in Settings.
 var defaultSwears = []string{"asshole", "cunt", "shit", "fuck", "fucker", "mother fucker", "bullshit", "fucking", "shithead", "cock", "jesus", "christ", "jesus christ", "goddammit", "goddamn", "god damn", "bitch", "dickhead"}
 
+// commonSwears and commonBlasphemies are the word lists Settings can add to
+// the swear list. Every plural and ending is listed because only whole words match.
+var commonSwears = []string{
+	"fuck", "fucks", "fucked", "fucker", "fuckers", "fucking", "fuckin", "fucked up", "fuckhead",
+	"fuckface", "clusterfuck", "motherfucker", "motherfuckers", "motherfucking", "mother fucker",
+	"shit", "shits", "shitty", "shitting", "shithead", "shithole", "shitload", "shitfaced",
+	"bullshit", "horseshit", "dipshit", "asshole", "assholes", "jackass", "dumbass", "smartass",
+	"badass", "bitch", "bitches", "bitching", "bitchy", "son of a bitch", "bastard", "bastards",
+	"cunt", "cunts", "cock", "cocks", "cocksucker", "cocksuckers", "cocksucking", "dick", "dicks",
+	"dickhead", "prick", "pricks", "pussy", "pussies", "twat", "slut", "whore", "tits", "douche",
+	"douchebag", "piss", "pissed", "pissing", "crap", "crappy", "damn", "damned", "dammit", "damn it",
+	"arse", "arsehole", "wanker", "bollocks", "bugger",
+}
+
+var commonBlasphemies = []string{
+	"jesus", "christ", "jesus christ", "jeez", "geez", "goddamn",
+	"goddamned", "goddammit", "god damn", "god dammit", "oh my god", "my god", "good god", "dear god",
+	"by god", "swear to god", "god almighty", "for god's sake", "good lord", "oh lord",
+	"lord almighty", "holy hell",
+}
+
 // subtitleChoice is one entry in the Subtitles menu: an .srt file, or a
 // built-in text track that's extracted when cleaning starts.
 type subtitleChoice struct {
@@ -2146,8 +2167,10 @@ func (app *SwearKillerApp) saveSettings() error {
 }
 
 func main() {
+	// Apps opened from Finder or the Dock don't get the shell's PATH, so add
+	// the Homebrew folders where ffmpeg, ffprobe and whisper-cli are installed.
+	os.Setenv("PATH", strings.Join([]string{os.Getenv("PATH"), "/opt/homebrew/bin", "/usr/local/bin"}, string(os.PathListSeparator)))
 	myApp := app.NewWithID("com.swear-killer.app")
-	myApp.SetIcon(nil) // You can add an icon later
 	myApp.Settings().SetTheme(appTheme{theme.DefaultTheme()})
 	buildMainWindow(myApp).ShowAndRun()
 }
@@ -2245,7 +2268,28 @@ func buildMainWindow(myApp fyne.App) fyne.Window {
 		}
 	}
 	myWindow.SetContent(tabs)
+	if problem := missingToolsProblem(); problem != "" {
+		app.log(problem)
+		dialog.ShowInformation("Setup needed", problem, myWindow)
+	}
 	return myWindow
+}
+
+// missingToolsProblem says which of the tools every clean needs aren't
+// installed and how to install them, or "" if they're all found.
+func missingToolsProblem() string {
+	var missing []string
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			missing = append(missing, tool)
+		}
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Swear Killer can't clean videos yet because it couldn't find %s.\n"+
+		"Install it with Homebrew (https://brew.sh) by running this in Terminal,\n"+
+		"then reopen Swear Killer:\n\n  brew install ffmpeg", strings.Join(missing, " and "))
 }
 
 // buildCleanTab lays out choosing what to clean, the options, the Clean
@@ -3121,6 +3165,21 @@ func (app *SwearKillerApp) buildSettingsTab() fyne.CanvasObject {
 	resetButton := widget.NewButton("Reset to Defaults", func() {
 		swearEntry.SetText(strings.Join(defaultSwears, "\n"))
 	})
+	addWords := func(words []string) {
+		swears := parseSwearList(swearEntry.Text)
+		isListed := make(map[string]bool, len(swears))
+		for _, swear := range swears {
+			isListed[strings.ToLower(swear)] = true
+		}
+		for _, word := range words {
+			if !isListed[word] {
+				swears = append(swears, word)
+			}
+		}
+		swearEntry.SetText(strings.Join(swears, "\n"))
+	}
+	addSwearsButton := widget.NewButton("Add Common Swears", func() { addWords(commonSwears) })
+	addBlasphemiesButton := widget.NewButton("Add Blasphemies", func() { addWords(commonBlasphemies) })
 
 	heading := func(text string) *widget.Label {
 		return widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -3134,8 +3193,10 @@ func (app *SwearKillerApp) buildSettingsTab() fyne.CanvasObject {
 		widget.NewHyperlink("Get a free key at subdl.com", keyPage),
 		widget.NewSeparator(),
 		heading("Swear words"),
-		secondaryText(`One word or phrase per line. Only whole words match, so "ass" won't mute "class".`),
+		secondaryText(`One word or phrase per line. Only whole words match, so "ass" won't mute "class". `+
+			`The Add buttons append a ready-made list, skipping words you already have; delete any you don't want.`),
 	)
-	bottom := container.NewBorder(nil, nil, nil, resetButton, saveProblem)
+	bottom := container.NewVBox(saveProblem,
+		container.NewHBox(addSwearsButton, addBlasphemiesButton, layout.NewSpacer(), resetButton))
 	return container.NewPadded(container.NewBorder(top, bottom, nil, nil, swearEntry))
 }

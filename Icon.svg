@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a4256"/><stop offset="1" stop-color="#161a24"/></linearGradient>
+<linearGradient id="bubble" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#dfe4ee"/></linearGradient>
+<linearGradient id="bar" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff5a5f"/><stop offset="1" stop-color="#d7263d"/></linearGradient>
+<clipPath id="round"><rect width="1024" height="1024" rx="230"/></clipPath>
+</defs>
+<rect width="1024" height="1024" fill="url(#bg)"/>
+<path d="M250 190 H774 A118 118 0 0 1 892 308 V590 A118 118 0 0 1 774 708 H460 L288 856 L315 708 H250 A118 118 0 0 1 132 590 V308 A118 118 0 0 1 250 190 Z" fill="url(#bubble)"/>
+<text x="520" y="532" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="900" font-size="240" letter-spacing="16" fill="#1d2230">#$@!</text>
+<line x1="170" y1="672" x2="854" y2="226" stroke="#1d2230" stroke-width="114" stroke-linecap="round"/>
+<line x1="170" y1="672" x2="854" y2="226" stroke="url(#bar)" stroke-width="74" stroke-linecap="round"/>
+</svg>
