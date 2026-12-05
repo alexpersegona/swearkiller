@@ -91,6 +91,7 @@ stay separate Homebrew installs; the app tells you if FFmpeg is missing.
 2. **Clean tab: one video**
    - Choose **One video**, then click **Choose…** next to Video
    - Subtitles are picked automatically: an `.srt` next to the video, or its built-in English text track. Use the menu to pick another track, or **Choose .srt…** for a downloaded file
+   - No usable subtitles, or poor ones? **Download from SubDL** fetches them for the film or episode named in the file (name films like `Heat (1995).mkv`) and saves the `.srt` next to the video. Press it again to try the next-best match. Downloads are checked against the audio when you clean
    - The clean copy is saved next to the video with "-CLEAN" added; click **Change…** to save it elsewhere
    - Click **Clean Video** and watch the progress bar and Activity log
 
@@ -102,10 +103,11 @@ stay separate Homebrew installs; the app tells you if FFmpeg is missing.
 4. **Options**
    - **Timing** shifts the subtitles if they're out of sync (negative is earlier)
    - **Muting** mutes only the swear word using speech recognition (whisper-cpp), or the whole subtitle line when off
+   - **Skip scenes** (one video only) takes one `start-end` time per line, like `22:02-22:14`. They're saved as an `.edl` file next to the clean copy; keep the two together. Jellyfin skips those scenes with the [EdlToMediaSegments](https://github.com/rrhett/EdlToMediaSegments) plugin and Commercial segments set to Skip; Kodi reads `.edl` files on its own
 
 5. **History tab**: every run and video, with the error and log for anything that failed
 
-6. **Settings tab**: your SubDL API key (downloads missing subtitles for shows) and the swear word list. Changes save as you make them
+6. **Settings tab**: your SubDL API key (for downloading subtitles) and the swear word list. Changes save as you make them
 
 ### Command-Line Usage
 

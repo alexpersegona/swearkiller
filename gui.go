@@ -81,6 +81,7 @@ type subtitleChoice struct {
 	label   string
 	srtPath string
 	track   *SubtitleStream
+	finder  *subdlFinder // set when the .srt was downloaded from SubDL this session
 }
 
 // SwearKillerApp holds the GUI state
@@ -94,6 +95,9 @@ type SwearKillerApp struct {
 	subdlAPIKey     string
 	history         *historyDB
 	isRunning       bool
+	isListingSubs   bool // looking through the chosen video for subtitles
+	isFetchingSubs  bool // downloading subtitles from SubDL
+	subdlFinder     *subdlFinder
 	myWindow        fyne.Window
 
 	cleanTab          *fyne.Container
@@ -107,6 +111,7 @@ type SwearKillerApp struct {
 	subtitleSelect    *widget.Select
 	subtitleNote      *widget.RichText
 	chooseSRTBtn      *widget.Button
+	downloadSubsBtn   *widget.Button
 	outputName        *widget.Label
 	outputFolder      *widget.RichText
 	changeOutputBtn   *widget.Button
@@ -117,6 +122,7 @@ type SwearKillerApp struct {
 	episodesNote      *widget.RichText
 	showSubtitlesText *widget.Label
 	offsetEntry       *widget.Entry
+	scenesEntry       *widget.Entry
 	wordLevelMute     *widget.Check
 	cleanBtn          *widget.Button
 	statusIcon        *widget.Icon
@@ -1004,20 +1010,13 @@ func subdlRequest(requestURL string) ([]byte, http.Header, error) {
 	}
 }
 
-// subdlSearchEpisode finds English subtitles for one episode, including
-// season packs that contain it.
-func subdlSearchEpisode(apiKey, show string, season, episode int) (matchedTitle string, matchedYear int, found []subdlSubtitle, err error) {
-	query := url.Values{
-		"api_key":        {apiKey},
-		"film_name":      {show},
-		"type":           {"tv"},
-		"season_number":  {strconv.Itoa(season)},
-		"episode_number": {strconv.Itoa(episode)},
-		"languages":      {"EN"},
-		"subs_per_page":  {"30"},
-		"releases":       {"1"}, // other release names each subtitle is known to fit
-		"unpack":         {"1"}, // list the files inside season packs
-	}
+// subdlSearch runs a SubDL search and returns the title it matched ("" when
+// SubDL doesn't know it) with that title's English subtitles.
+func subdlSearch(apiKey string, query url.Values) (matchedTitle string, matchedYear int, found []subdlSubtitle, err error) {
+	query.Set("api_key", apiKey)
+	query.Set("languages", "EN")
+	query.Set("subs_per_page", "30")
+	query.Set("releases", "1") // other release names each subtitle is known to fit
 	body, _, err := subdlRequest(subdlSearchURL + "?" + query.Encode())
 	if err != nil {
 		return "", 0, nil, err
@@ -1035,14 +1034,41 @@ func subdlSearchEpisode(apiKey, show string, season, episode int) (matchedTitle 
 		return "", 0, nil, subdlError{"SubDL sent a response this app doesn't understand"}
 	}
 	if !answer.Status || len(answer.Results) == 0 {
-		return "", 0, nil, nil // SubDL doesn't know the show
+		return "", 0, nil, nil // SubDL doesn't know the title
 	}
 	for _, subtitle := range answer.Subtitles {
-		if strings.EqualFold(subtitle.Language, "EN") && subtitle.coversEpisode(season, episode) {
+		if strings.EqualFold(subtitle.Language, "EN") {
 			found = append(found, subtitle)
 		}
 	}
 	return answer.Results[0].Name, int(answer.Results[0].Year), found, nil
+}
+
+// subdlSearchEpisode finds English subtitles for one episode, including
+// season packs that contain it.
+func subdlSearchEpisode(apiKey, show string, season, episode int) (matchedTitle string, matchedYear int, found []subdlSubtitle, err error) {
+	matchedTitle, matchedYear, subtitles, err := subdlSearch(apiKey, url.Values{
+		"film_name":      {show},
+		"type":           {"tv"},
+		"season_number":  {strconv.Itoa(season)},
+		"episode_number": {strconv.Itoa(episode)},
+		"unpack":         {"1"}, // list the files inside season packs
+	})
+	for _, subtitle := range subtitles {
+		if subtitle.coversEpisode(season, episode) {
+			found = append(found, subtitle)
+		}
+	}
+	return matchedTitle, matchedYear, found, err
+}
+
+// subdlSearchMovie finds English subtitles for a film. year may be 0.
+func subdlSearchMovie(apiKey, title string, year int) (matchedTitle string, matchedYear int, found []subdlSubtitle, err error) {
+	query := url.Values{"film_name": {title}, "type": {"movie"}}
+	if year != 0 {
+		query.Set("year", strconv.Itoa(year))
+	}
+	return subdlSearch(apiKey, query)
 }
 
 // subdlDownload downloads a subtitle (a zip for packs and most single
@@ -1195,6 +1221,138 @@ func sameShowName(a, b string) bool {
 	return simplify(a) == simplify(b)
 }
 
+var (
+	movieYearPattern    = regexp.MustCompile(`\b(19[2-9]\d|20\d\d)\b`)
+	movieReleasePattern = regexp.MustCompile(`(?i)\b(2160p|1080p|720p|576p|480p|4k|uhd|blu-?ray|bdrip|brrip|remux|web-?dl|web-?rip|hdtv|dvdrip|hdrip|x26[45]|h\.?26[45]|hevc|extended|unrated|remastered|proper|repack|imax|directors?)\b`)
+)
+
+// movieFromFileName guesses a film's title and year from its file name
+// ("Heat.1995.1080p.BluRay.mkv", "Blade Runner 2049 (2017).mkv"), using the
+// folder's name instead when only that has the year ("Heat (1995)/Heat.mkv").
+func movieFromFileName(videoPath string) (title string, year int) {
+	parse := func(text string) (string, int) {
+		text = regexp.MustCompile(`\[[^\]]*\]`).ReplaceAllString(text, " ")
+		if location := movieReleasePattern.FindStringIndex(text); location != nil && location[0] > 0 {
+			text = text[:location[0]]
+		}
+		found := 0
+		// The last year is the film's, unless the name starts with it: "1917" is a title.
+		if years := movieYearPattern.FindAllStringIndex(text, -1); len(years) > 0 && years[len(years)-1][0] > 0 {
+			last := years[len(years)-1]
+			found, _ = strconv.Atoi(text[last[0]:last[1]])
+			text = text[:last[0]]
+		}
+		text = strings.Join(strings.FieldsFunc(text, func(r rune) bool { return r == '.' || r == '_' || r == ' ' }), " ")
+		return strings.Trim(text, " -(["), found
+	}
+	title, year = parse(strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath)))
+	if year == 0 {
+		if folderTitle, folderYear := parse(filepath.Base(filepath.Dir(videoPath))); folderYear != 0 && folderTitle != "" {
+			return folderTitle, folderYear
+		}
+	}
+	return title, year
+}
+
+// sortByRelease puts the subtitles most likely timed like the video first.
+func sortByRelease(videoPath string, subtitles []subdlSubtitle) {
+	video := parseRelease(strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath)))
+	score := func(s subdlSubtitle) int {
+		return releaseScore(video, append([]string{s.ReleaseName}, s.Releases...))
+	}
+	sort.SliceStable(subtitles, func(i, j int) bool { return score(subtitles[i]) > score(subtitles[j]) })
+}
+
+// subdlFinder downloads SubDL subtitles for the one video chosen on the Clean
+// tab. Each fetchNext downloads the next-best candidate, so it can be called
+// again when the last one turned out to be wrong.
+type subdlFinder struct {
+	apiKey, videoPath string
+	title             string // what SubDL matched, like "Heat (1995)" or "Breaking Bad S01E03"
+	candidates        []subdlSubtitle
+	isSearched        bool
+	next              int
+	saved             string // the .srt this finder wrote
+}
+
+// fetchNext downloads the next candidate and saves it next to the video,
+// returning the saved path and the release the subtitles were made for.
+func (f *subdlFinder) fetchNext(logf func(string)) (srtPath, release string, err error) {
+	var season, episode int
+	code := episodeCode(filepath.Base(f.videoPath))
+	fmt.Sscanf(code, "S%02dE%02d", &season, &episode)
+	if !f.isSearched {
+		if code != "" {
+			packs, singles, err := searchEpisodeSubtitles(f.apiKey, f.videoPath, season, episode, logf)
+			if err != nil {
+				return "", "", err
+			}
+			show, _ := showFromFileName(f.videoPath)
+			f.title = show + " " + code
+			f.candidates = append(singles, packs...)
+		} else if f.title, f.candidates, err = searchMovieSubtitles(f.apiKey, f.videoPath, logf); err != nil {
+			return "", "", err
+		}
+		sortByRelease(f.videoPath, f.candidates)
+		f.isSearched = true
+	}
+	for f.next < len(f.candidates) {
+		subtitle := f.candidates[f.next]
+		logf("Downloading subtitles from SubDL: " + subtitle.ReleaseName)
+		files, err := subdlDownload(f.apiKey, subtitle.URL)
+		if err != nil {
+			return "", "", err
+		}
+		f.next++
+		knownEpisodes := map[string]int{}
+		for _, file := range subtitle.UnpackFiles {
+			knownEpisodes[filepath.Base(file.Name)] = int(file.Episode)
+		}
+		data := bestSubtitleFile(files, season, episode, knownEpisodes)
+		if data == nil {
+			continue
+		}
+		// A subtitle file already next to the video is the user's own, so the
+		// download is saved beside it instead of replacing it.
+		srtPath = sidecarPath(f.videoPath)
+		if fileExists(srtPath) && srtPath != f.saved {
+			srtPath = strings.TrimSuffix(srtPath, ".srt") + ".subdl.srt"
+		}
+		if err := os.WriteFile(srtPath, data, 0644); err != nil {
+			return "", "", fmt.Errorf("saving subtitles: %v", err)
+		}
+		f.saved = srtPath
+		return srtPath, subtitle.ReleaseName, nil
+	}
+	if len(f.candidates) == 0 {
+		return "", "", fmt.Errorf("SubDL has no English subtitles for %s. Choose an .srt file instead", f.title)
+	}
+	return "", "", fmt.Errorf("SubDL has no more subtitles to try for %s. Choose an .srt file instead", f.title)
+}
+
+// searchMovieSubtitles looks a film up on SubDL by the title and year in its
+// file name and returns what SubDL matched and its subtitles.
+func searchMovieSubtitles(apiKey, videoPath string, logf func(string)) (matched string, found []subdlSubtitle, err error) {
+	const howToName = "Rename the file to the film's exact title and year, like Heat (1995).mkv"
+	title, year := movieFromFileName(videoPath)
+	if title == "" {
+		return "", nil, fmt.Errorf("couldn't tell the film's title from the file name. %s", howToName)
+	}
+	matchedTitle, matchedYear, found, err := subdlSearchMovie(apiKey, title, year)
+	if err != nil {
+		return "", nil, err
+	}
+	if matchedTitle == "" {
+		return "", nil, fmt.Errorf("SubDL doesn't know a film called %q. %s", title, howToName)
+	}
+	matched = fmt.Sprintf("%s (%d)", matchedTitle, matchedYear)
+	if !sameShowName(matchedTitle, title) || (year != 0 && matchedYear != 0 && (matchedYear < year-1 || matchedYear > year+1)) {
+		return "", nil, fmt.Errorf("SubDL matched a different film: %s instead of %q (%d). %s", matched, title, year, howToName)
+	}
+	logf(fmt.Sprintf("SubDL: found %s with %d English subtitles", matched, len(found)))
+	return matched, found, nil
+}
+
 // subtitleFetcher downloads missing subtitles from SubDL during a folder run,
 // preferring season packs so one download covers every episode in a season.
 // It saves them next to each video as "<video name>.srt", which Jellyfin and
@@ -1249,7 +1407,7 @@ func (f *subtitleFetcher) fetch(videoPath string, logf func(string)) (string, er
 		f.seasons[key] = state
 	}
 	if _, searched := state.singles[episode]; !searched {
-		packs, singles, err := f.search(videoPath, season, episode, logf)
+		packs, singles, err := searchEpisodeSubtitles(f.apiKey, videoPath, season, episode, logf)
 		if err != nil {
 			return "", err
 		}
@@ -1315,14 +1473,15 @@ func (f *subtitleFetcher) fetch(videoPath string, logf func(string)) (string, er
 	return sidecar, nil
 }
 
-// search looks the episode up on SubDL and returns its season packs and
-// single-episode subtitles, each ordered by how likely they match the video.
-func (f *subtitleFetcher) search(videoPath string, season, episode int, logf func(string)) (packs, singles []subdlSubtitle, err error) {
+// searchEpisodeSubtitles looks the episode up on SubDL and returns its season
+// packs and single-episode subtitles, each ordered by how likely they match
+// the video.
+func searchEpisodeSubtitles(apiKey, videoPath string, season, episode int, logf func(string)) (packs, singles []subdlSubtitle, err error) {
 	show, year := showFromFileName(videoPath)
 	if show == "" {
 		return nil, nil, fmt.Errorf("couldn't tell the show's name from the file name or folders")
 	}
-	title, titleYear, found, err := subdlSearchEpisode(f.apiKey, show, season, episode)
+	title, titleYear, found, err := subdlSearchEpisode(apiKey, show, season, episode)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1333,10 +1492,6 @@ func (f *subtitleFetcher) search(videoPath string, season, episode int, logf fun
 		return nil, nil, fmt.Errorf("SubDL matched a different show: %q (%d) instead of %q (%d)", title, titleYear, show, year)
 	}
 
-	video := parseRelease(strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath)))
-	score := func(s subdlSubtitle) int {
-		return releaseScore(video, append([]string{s.ReleaseName}, s.Releases...))
-	}
 	for _, subtitle := range found {
 		if subtitle.isPack() {
 			packs = append(packs, subtitle)
@@ -1344,8 +1499,8 @@ func (f *subtitleFetcher) search(videoPath string, season, episode int, logf fun
 			singles = append(singles, subtitle)
 		}
 	}
-	sort.SliceStable(packs, func(i, j int) bool { return score(packs[i]) > score(packs[j]) })
-	sort.SliceStable(singles, func(i, j int) bool { return score(singles[i]) > score(singles[j]) })
+	sortByRelease(videoPath, packs)
+	sortByRelease(videoPath, singles)
 	logf(fmt.Sprintf("SubDL: found %q with %d season packs and %d single-episode subtitles for S%02dE%02d", title, len(packs), len(singles), season, episode))
 	return packs, singles, nil
 }
@@ -1413,9 +1568,10 @@ func subtitleFileEpisode(name string, season int, knownEpisodes map[string]int) 
 	return 0
 }
 
-// bestSubtitleFile picks the file for an episode out of a download, skipping
-// "forced" files that only cover foreign-language lines. knownEpisodes maps
-// file names to episodes from SubDL's index of the pack (may be nil).
+// bestSubtitleFile picks the file for an episode (0 for a film) out of a
+// download, skipping "forced" files that only cover foreign-language lines.
+// knownEpisodes maps file names to episodes from SubDL's index of the pack
+// (may be nil).
 func bestSubtitleFile(files map[string][]byte, season, episode int, knownEpisodes map[string]int) []byte {
 	var best []byte
 	var bestName string
@@ -1424,7 +1580,7 @@ func bestSubtitleFile(files map[string][]byte, season, episode int, knownEpisode
 		if strings.Contains(lower, "forced") {
 			continue
 		}
-		if subtitleFileEpisode(name, season, knownEpisodes) != episode && len(files) > 1 {
+		if episode > 0 && len(files) > 1 && subtitleFileEpisode(name, season, knownEpisodes) != episode {
 			continue
 		}
 		// Prefer the regular file over an SDH/hearing-impaired one, then the fuller one.
@@ -1768,42 +1924,58 @@ func (app *SwearKillerApp) cleanEpisode(videoPath, outputPath string, swears []s
 		return err
 	}
 	allCues = shiftCues(allCues, offset)
-	isBuiltIn := strings.HasPrefix(source, "built-in")
-	if problem := whisperSetupProblem(); !isBuiltIn && problem != "" {
-		logf(fmt.Sprintf("⚠️ Can't check that the subtitles match the audio (%s)", problem))
-	}
-	for !isBuiltIn && whisperSetupProblem() == "" {
-		fix, matched, heard, isMatch, err := measureSubtitleOffset(videoPath, allCues)
-		if err != nil {
-			logf(fmt.Sprintf("⚠️ Couldn't check that the subtitles match the audio: %v", err))
-			break
+	if !strings.HasPrefix(source, "built-in") {
+		var fetchNext func() (string, error)
+		if fetcher != nil && fetcher.wrote(srtPath) {
+			fetchNext = func() (string, error) { return fetcher.fetch(videoPath, logf) }
 		}
-		if isMatch {
-			if fix != 0 {
-				logf(fmt.Sprintf("Subtitles were %.1fs %s; corrected (%d of %d clearly heard lines matched)", math.Abs(fix), map[bool]string{true: "early", false: "late"}[fix > 0], matched, heard))
-				allCues = shiftCues(allCues, fix)
-			} else {
-				logf(fmt.Sprintf("Subtitles match the audio (%d of %d clearly heard lines)", matched, heard))
-			}
-			break
-		}
-		if fetcher == nil || !fetcher.wrote(srtPath) {
-			return fmt.Errorf("the subtitles (%s) don't match this video's audio: only %d of %d clearly heard lines lined up. "+
-				"They're probably for a different release, cut, or frame rate. Replace the .srt with one made for this release", filepath.Base(srtPath), matched, heard)
-		}
-		logf(fmt.Sprintf("❌ These subtitles don't match the audio (%d of %d clearly heard lines lined up); trying another", matched, heard))
-		if srtPath, err = fetcher.fetch(videoPath, logf); err != nil {
+		if allCues, err = alignSubtitles(videoPath, srtPath, allCues, offset, fetchNext, logf); err != nil {
 			return err
 		}
-		if allCues, err = parseSRTFile(srtPath); err != nil {
-			return err
-		}
-		allCues = shiftCues(allCues, offset)
 	}
 
 	cues := swearCues(allCues, swears, 0)
 	logf(fmt.Sprintf("Found %d subtitle lines with swears", len(cues)))
 	return muteSwears(videoPath, outputPath, cues, swears, isWordLevel, logf, onProgress)
+}
+
+// alignSubtitles checks subtitles that didn't come from the video itself
+// against its audio and returns them with small timing differences fixed.
+// cues already have offset applied. When they don't line up, fetchNext (may
+// be nil) downloads replacement subtitles to try and returns their path.
+func alignSubtitles(videoPath, srtPath string, cues []subtitleCue, offset float64, fetchNext func() (string, error),
+	logf func(string)) ([]subtitleCue, error) {
+	if problem := whisperSetupProblem(); problem != "" {
+		logf(fmt.Sprintf("⚠️ Can't check that the subtitles match the audio (%s)", problem))
+		return cues, nil
+	}
+	for {
+		fix, matched, heard, isMatch, err := measureSubtitleOffset(videoPath, cues)
+		if err != nil {
+			logf(fmt.Sprintf("⚠️ Couldn't check that the subtitles match the audio: %v", err))
+			return cues, nil
+		}
+		if isMatch && fix == 0 {
+			logf(fmt.Sprintf("Subtitles match the audio (%d of %d clearly heard lines)", matched, heard))
+			return cues, nil
+		}
+		if isMatch {
+			logf(fmt.Sprintf("Subtitles were %.1fs %s; corrected (%d of %d clearly heard lines matched)", math.Abs(fix), map[bool]string{true: "early", false: "late"}[fix > 0], matched, heard))
+			return shiftCues(cues, fix), nil
+		}
+		if fetchNext == nil {
+			return nil, fmt.Errorf("the subtitles (%s) don't match this video's audio: only %d of %d clearly heard lines lined up. "+
+				"They're probably for a different release, cut, or frame rate. Replace the .srt with one made for this release", filepath.Base(srtPath), matched, heard)
+		}
+		logf(fmt.Sprintf("❌ These subtitles don't match the audio (%d of %d clearly heard lines lined up); trying another", matched, heard))
+		if srtPath, err = fetchNext(); err != nil {
+			return nil, err
+		}
+		if cues, err = parseSRTFile(srtPath); err != nil {
+			return nil, err
+		}
+		cues = shiftCues(cues, offset)
+	}
 }
 
 // askToSkipFailedEpisode alerts the user that a video failed and blocks until
@@ -2310,6 +2482,7 @@ func (app *SwearKillerApp) buildCleanTab() fyne.CanvasObject {
 	app.chooseSRTBtn = widget.NewButton("Choose .srt…", func() {
 		app.pickPath("Choose the subtitles (.srt) for this video", false, app.chooseSRT)
 	})
+	app.downloadSubsBtn = widget.NewButton("Download from SubDL", app.downloadSubtitles)
 
 	app.outputName = widget.NewLabel("")
 	app.outputName.Truncation = fyne.TextTruncateEllipsis
@@ -2357,6 +2530,20 @@ func (app *SwearKillerApp) buildCleanTab() fyne.CanvasObject {
 	}
 	muting := tightStack(app.wordLevelMute, secondaryText(mutingHint))
 
+	app.scenesEntry = widget.NewMultiLineEntry()
+	app.scenesEntry.SetPlaceHolder("22:02-22:14\n44:01-45:59")
+	app.scenesEntry.SetMinRowsVisible(3)
+	scenesHint := secondaryText(skipScenesHint)
+	app.scenesEntry.OnChanged = func(text string) {
+		if _, err := parseSkipScenes(text); err != nil {
+			setSecondaryText(scenesHint, err.Error())
+		} else {
+			setSecondaryText(scenesHint, skipScenesHint)
+		}
+		app.updateControls()
+	}
+	scenes := tightStack(app.scenesEntry, scenesHint)
+
 	chooseRow := func(button *widget.Button, value ...fyne.CanvasObject) fyne.CanvasObject {
 		return container.NewBorder(nil, nil, nil, container.NewVBox(button), tightStack(value...))
 	}
@@ -2367,9 +2554,12 @@ func (app *SwearKillerApp) buildCleanTab() fyne.CanvasObject {
 	app.videoRows = append([]fyne.CanvasObject{
 		formLabel("Clean"), container.NewHBox(app.modeChoice),
 		formLabel("Video"), chooseRow(app.chooseVideoBtn, app.videoName, app.videoFolder),
-		formLabel("Subtitles"), chooseRow(app.chooseSRTBtn, app.subtitleSelect, app.subtitleNote),
+		formLabel("Subtitles"), container.NewBorder(nil, nil, nil,
+			container.NewVBox(container.NewHBox(app.downloadSubsBtn, app.chooseSRTBtn)),
+			tightStack(app.subtitleSelect, app.subtitleNote)),
 		formLabel("Save as"), chooseRow(app.changeOutputBtn, app.outputName, app.outputFolder),
 	}, sharedRows...)
+	app.videoRows = append(app.videoRows, formLabel("Skip scenes"), scenes)
 	app.showRows = append([]fyne.CanvasObject{
 		formLabel("Clean"), container.NewHBox(app.modeChoice),
 		formLabel("Show"), chooseRow(app.chooseShowBtn, app.showName, app.showFolder),
@@ -2435,6 +2625,63 @@ func whisperSetupSteps(problem string) string {
 		problem, filepath.Dir(modelPath), modelPath, whisperModelURL)
 }
 
+const skipScenesHint = "Optional. One start-end time per line. They're saved in an .edl file next to the clean copy, which Jellyfin uses to skip those scenes."
+
+// parseSkipScenes reads one "start-end" time range per line, such as
+// "22:02-22:14" or "1:02:03 - 1:04:10.5".
+func parseSkipScenes(text string) ([]Segment, error) {
+	var scenes []Segment
+	for _, line := range strings.Split(text, "\n") {
+		if line = strings.TrimSpace(line); line == "" {
+			continue
+		}
+		problem := fmt.Errorf("%q isn't a time range like 22:02-22:14", line)
+		startText, endText, isRange := strings.Cut(strings.ReplaceAll(line, "–", "-"), "-")
+		if !isRange {
+			return nil, problem
+		}
+		start, startErr := parseClockTime(startText)
+		end, endErr := parseClockTime(endText)
+		if startErr != nil || endErr != nil {
+			return nil, problem
+		}
+		if end <= start {
+			return nil, fmt.Errorf("%q ends before it starts", line)
+		}
+		scenes = append(scenes, Segment{Start: start, End: end})
+	}
+	return scenes, nil
+}
+
+// parseClockTime turns "45", "22:02" or "1:02:03.5" into seconds.
+func parseClockTime(text string) (float64, error) {
+	parts := strings.Split(strings.TrimSpace(text), ":")
+	if len(parts) > 3 {
+		return 0, errors.New("too many colons")
+	}
+	seconds := 0.0
+	for i, part := range parts {
+		value, err := strconv.ParseFloat(part, 64)
+		if err != nil || value < 0 || (i > 0 && value >= 60) {
+			return 0, errors.New("not a time")
+		}
+		seconds = seconds*60 + value
+	}
+	return seconds, nil
+}
+
+// writeSkipFile saves the scenes to skip as an .edl file named after the
+// video. Each line is "start end 3" in seconds; 3 marks a commercial break,
+// which Jellyfin (with an EDL plugin) and Kodi skip during playback.
+func writeSkipFile(videoPath string, scenes []Segment) (string, error) {
+	var lines strings.Builder
+	for _, scene := range scenes {
+		fmt.Fprintf(&lines, "%.3f %.3f 3\n", scene.Start, scene.End)
+	}
+	edlPath := strings.TrimSuffix(videoPath, filepath.Ext(videoPath)) + ".edl"
+	return edlPath, os.WriteFile(edlPath, []byte(lines.String()), 0644)
+}
+
 func parseOffset(text string) (float64, error) {
 	if text = strings.TrimSpace(text); text == "" {
 		return 0, nil
@@ -2453,11 +2700,14 @@ func (app *SwearKillerApp) updateControls() {
 			control.Disable()
 		}
 	}
-	isIdle := !app.isRunning
+	isIdle := !app.isRunning && !app.isFetchingSubs
 	_, offsetErr := parseOffset(app.offsetEntry.Text)
+	_, scenesErr := parseSkipScenes(app.scenesEntry.Text)
+	setEnabled(app.scenesEntry, isIdle)
 	setEnabled(app.modeChoice, isIdle)
 	setEnabled(app.chooseVideoBtn, isIdle)
 	setEnabled(app.chooseSRTBtn, isIdle && app.videoPath != "")
+	setEnabled(app.downloadSubsBtn, isIdle && app.videoPath != "" && !app.isListingSubs)
 	setEnabled(app.subtitleSelect, isIdle && len(app.subtitleSelect.Options) > 0)
 	setEnabled(app.changeOutputBtn, isIdle && app.videoPath != "")
 	setEnabled(app.chooseShowBtn, isIdle)
@@ -2477,7 +2727,7 @@ func (app *SwearKillerApp) updateControls() {
 		return
 	}
 	app.cleanBtn.SetText("Clean Video")
-	setEnabled(app.cleanBtn, isIdle && offsetErr == nil && app.videoPath != "" && app.subtitleSelect.SelectedIndex() >= 0)
+	setEnabled(app.cleanBtn, isIdle && offsetErr == nil && scenesErr == nil && app.videoPath != "" && app.subtitleSelect.SelectedIndex() >= 0)
 }
 
 // log adds a line to the activity log and scrolls to it.
@@ -2544,6 +2794,8 @@ func (app *SwearKillerApp) chooseVideo(videoPath string) {
 	setSecondaryText(app.videoFolder, tildePath(filepath.Dir(videoPath)))
 	app.setOutputPath(cleanOutputPath(videoPath))
 
+	app.subdlFinder = nil
+	app.isListingSubs = true
 	app.subtitleChoices = nil
 	app.subtitleSelect.ClearSelected()
 	app.subtitleSelect.SetOptions(nil)
@@ -2558,6 +2810,7 @@ func (app *SwearKillerApp) chooseVideo(videoPath string) {
 			if app.videoPath != videoPath {
 				return // another video was picked meanwhile
 			}
+			app.isListingSubs = false
 			app.setSubtitleChoices(choices, best, note)
 		})
 	}()
@@ -2591,9 +2844,9 @@ func findSubtitleChoices(videoPath string) (choices []subtitleChoice, best int, 
 	switch {
 	case len(choices) > 0:
 	case hasImageTracks:
-		note = "The built-in subtitles are images, which can't be read as text. Choose an .srt file."
+		note = "The built-in subtitles are images, which can't be read as text. Download text ones from SubDL or choose an .srt file."
 	default:
-		note = "No subtitles found next to the video or built into it. Choose an .srt file."
+		note = "No subtitles found next to the video or built into it. Download them from SubDL or choose an .srt file."
 	}
 	return choices, best, note
 }
@@ -2633,6 +2886,45 @@ func (app *SwearKillerApp) chooseSRT(srtPath string) {
 	}
 	choices := append([]subtitleChoice{{label: filepath.Base(srtPath), srtPath: srtPath}}, app.subtitleChoices...)
 	app.setSubtitleChoices(choices, 0, "")
+}
+
+// downloadSubtitles fetches the chosen video's subtitles from SubDL, saves
+// them next to it, and selects them. Each press fetches the next-best match.
+func (app *SwearKillerApp) downloadSubtitles() {
+	if app.subdlAPIKey == "" {
+		setSecondaryText(app.subtitleNote, "Add your SubDL API key in Settings to download subtitles. It's free at subdl.com.")
+		app.updateControls()
+		return
+	}
+	if app.subdlFinder == nil || app.subdlFinder.apiKey != app.subdlAPIKey {
+		app.subdlFinder = &subdlFinder{apiKey: app.subdlAPIKey, videoPath: app.videoPath}
+	}
+	finder := app.subdlFinder
+	app.isFetchingSubs = true
+	setSecondaryText(app.subtitleNote, "Looking on SubDL…")
+	app.updateControls()
+
+	go func() {
+		srtPath, release, err := finder.fetchNext(func(message string) { fyne.Do(func() { app.log(message) }) })
+		fyne.Do(func() {
+			app.isFetchingSubs = false
+			if err != nil {
+				app.log(fmt.Sprintf("❌ No subtitles downloaded: %v", err))
+				setSecondaryText(app.subtitleNote, fmt.Sprintf("No subtitles downloaded: %v.", err))
+				app.updateControls()
+				return
+			}
+			app.log("Saved the subtitles as " + srtPath)
+			choices := []subtitleChoice{{label: "From SubDL: " + filepath.Base(srtPath), srtPath: srtPath, finder: finder}}
+			for _, choice := range app.subtitleChoices {
+				if choice.srtPath != srtPath {
+					choices = append(choices, choice)
+				}
+			}
+			app.setSubtitleChoices(choices, 0, fmt.Sprintf("Downloaded for %s: %s. They're checked against the audio when you clean. "+
+				"Press Download again to try a different one.", finder.title, release))
+		})
+	}()
 }
 
 func (app *SwearKillerApp) setOutputPath(outputPath string) {
@@ -2752,6 +3044,8 @@ func (app *SwearKillerApp) cleanRunOptions() (offset float64, isWordLevel bool, 
 // cleanVideo cleans the chosen video with the chosen subtitles.
 func (app *SwearKillerApp) cleanVideo() {
 	offset, isWordLevel, swears := app.cleanRunOptions()
+	scenes, _ := parseSkipScenes(app.scenesEntry.Text) // the Clean button is disabled while it's invalid
+	scenes = mergeSegments(scenes)
 	videoPath, outputPath := app.videoPath, app.outputPath
 	choice := app.subtitleChoices[app.subtitleSelect.SelectedIndex()]
 	name := filepath.Base(videoPath)
@@ -2776,6 +3070,14 @@ func (app *SwearKillerApp) cleanVideo() {
 				app.showStatus(fmt.Sprintf("Muting %s, %s", name, formatTimeLeft(remaining)), fraction)
 			})
 		})
+		if err == nil && len(scenes) > 0 {
+			edlPath, edlErr := writeSkipFile(outputPath, scenes)
+			if edlErr != nil {
+				err = fmt.Errorf("the clean copy was saved, but the scenes to skip couldn't be: %v", edlErr)
+			} else {
+				logf(fmt.Sprintf("Saved %d scenes to skip in %s. Keep it in the same folder as the clean copy.", len(scenes), filepath.Base(edlPath)))
+			}
+		}
 
 		summary := "Saved " + filepath.Base(outputPath)
 		if err != nil {
@@ -2819,6 +3121,21 @@ func cleanWithSubtitles(videoPath, outputPath string, choice subtitleChoice, swe
 	allCues, err := parseSRTFile(srtPath)
 	if err != nil {
 		return err
+	}
+	if choice.finder != nil {
+		tries := 1
+		fetchNext := func() (string, error) {
+			if tries >= subdlMaxAttempts {
+				return "", fmt.Errorf("tried %d different subtitles from SubDL and none matched the audio. Choose an .srt file made for this release", tries)
+			}
+			tries++
+			next, _, err := choice.finder.fetchNext(logf)
+			return next, err
+		}
+		if allCues, err = alignSubtitles(videoPath, srtPath, shiftCues(allCues, offset), offset, fetchNext, logf); err != nil {
+			return err
+		}
+		offset = 0 // already applied to allCues
 	}
 	cues := swearCues(allCues, swears, offset)
 	logf(fmt.Sprintf("Found %d subtitle lines with swears", len(cues)))
